@@ -1,0 +1,17 @@
+node_modules/
+dist/
+frontend/public/engine/
+
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+
+# Datasets and checkpoints stay out of git
+models/data/*
+!models/data/.gitkeep
+!models/data/*.py
+*.pt
+*.safetensors
+
+.DS_Store
