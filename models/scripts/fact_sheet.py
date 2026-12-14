@@ -1,33 +1,39 @@
 # Fact sheet: FEN in, plain-text list of chess facts out.
-#
 # Every fact comes from Stockfish or python-chess, never from a language model.
 # The coach model reads this sheet and explains it; it never has to calculate chess itself.
 #
-# Command line:
+# One position:
 #   python fact_sheet.py --fen "r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3"
 #   python fact_sheet.py --fen "..." --depth 22 --lines 3 --plies 6
+#
+# Many positions in parallel (one FEN per line in, one JSON sheet per line out):
+#   python fact_sheet.py --input positions.txt --output sheets.jsonl
 #
 # From Python:
 #   from fact_sheet import fact_sheet
 #   print(fact_sheet("<fen>", depth=18))
 
 import argparse
+import json
 import math
 import os
 import shutil
 import sys
+from functools import partial
+from multiprocessing import Pool
 
 import chess
 import chess.engine
 
-
-# ---------------------------------------------------------------------------
-# Settings
-# ---------------------------------------------------------------------------
-
 STOCKFISH_PATH = shutil.which("stockfish")
-THREADS = max(1, (os.cpu_count() or 2) - 2)  # leave a couple of cores free
-HASH_MB = 1024
+
+# One position at a time: one engine gets most of the CPU.
+# Batch mode: many engines with one thread each finish a large batch faster than one big engine.
+SINGLE_THREADS = max(1, (os.cpu_count() or 2) - 2)
+SINGLE_HASH_MB = 1024
+WORKERS = max(1, (os.cpu_count() or 2) - 2)
+WORKER_THREADS = 1
+WORKER_HASH_MB = 128
 
 DEFAULT_DEPTH = 18  # search depth for the main lines
 DEFAULT_LINES = 3   # how many candidate moves to analyse (Stockfish MultiPV)
@@ -47,44 +53,43 @@ GAP_LARGE = 15
 # A forced mate is treated as this many centipawns when converting to a win percentage
 MATE_CP = 10000
 
-PIECE_VALUES = {
-    chess.PAWN: 1,
-    chess.KNIGHT: 3,
-    chess.BISHOP: 3,
-    chess.ROOK: 5,
-    chess.QUEEN: 9,
-    chess.KING: 0,
-}
+PIECE_VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 0}
+PIECE_ORDER = (chess.KING, chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT)
 
 
-# ---------------------------------------------------------------------------
-# Small helpers
-# ---------------------------------------------------------------------------
-
-def color_name(color: bool) -> str:
+def color_name(color):
     return "White" if color == chess.WHITE else "Black"
 
 
-def describe(board: chess.Board, square: int) -> str:
+def describe(board, square):
     # For example "Black knight on f6"
     piece = board.piece_at(square)
     return f"{color_name(piece.color)} {chess.piece_name(piece.piece_type)} on {chess.square_name(square)}"
 
 
-def material(board: chess.Board, color: bool) -> int:
+def material(board, color):
     return sum(value * len(board.pieces(piece_type, color)) for piece_type, value in PIECE_VALUES.items())
 
 
-def material_edge(board: chess.Board, color: bool) -> int:
+def material_edge(board, color):
     # How many points `color` is ahead (negative if behind)
     return material(board, color) - material(board, not color)
 
 
-def game_phase(board: chess.Board) -> str:
-    # Based on the non-pawn material left on the board (62 at the start of the game)
-    pieces = (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN)
-    non_pawn = sum(PIECE_VALUES[p] * len(board.pieces(p, c)) for p in pieces for c in chess.COLORS)
+def piece_list(board, color):
+    # Readable version of the board, since small models struggle to decode FENs.
+    # For example "Ke1, Qd1, Bc4, Nf3; pawns a2 b2 c2 d2 e4 f2 g2 h2"
+    pieces = [chess.piece_symbol(t).upper() + chess.square_name(sq)
+              for t in PIECE_ORDER for sq in board.pieces(t, color)]
+    pawns = " ".join(chess.square_name(sq) for sq in board.pieces(chess.PAWN, color))
+    text = ", ".join(pieces)
+    return f"{text}; pawns {pawns}" if pawns else text
 
+
+def game_phase(board):
+    # Based on the non-pawn material left on the board (62 at the start of the game)
+    non_pawn = sum(PIECE_VALUES[p] * len(board.pieces(p, c))
+                   for p in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN) for c in chess.COLORS)
     if board.fullmove_number <= 10 and non_pawn >= 54:
         return "opening"
     if non_pawn <= 26:
@@ -92,12 +97,12 @@ def game_phase(board: chess.Board) -> str:
     return "middlegame"
 
 
-def win_percent(centipawns: int) -> float:
+def win_percent(centipawns):
     # Lichess formula: turns a centipawn score into a 0 to 100 winning chance for that player
     return 50 + 50 * (2 / (1 + math.exp(-0.00368208 * centipawns)) - 1)
 
 
-def format_score(score: chess.engine.Score) -> str:
+def format_score(score):
     # "+0.54" for a normal eval, "#3" for mate in 3, "#-3" for getting mated in 3
     if score.is_mate():
         moves = score.mate()
@@ -105,29 +110,32 @@ def format_score(score: chess.engine.Score) -> str:
     return f"{score.score() / 100:+.2f}"
 
 
-def move_label(board: chess.Board, san: str) -> str:
+def move_label(board, san):
     # Adds the move number: "14. Qc2" for White, "14... Bd6" for Black
     if board.turn == chess.WHITE:
         return f"{board.fullmove_number}. {san}"
     return f"{board.fullmove_number}... {san}"
 
 
-# ---------------------------------------------------------------------------
-# Tactical facts about a single position
-# ---------------------------------------------------------------------------
+def checked_board(fen):
+    # Raises ValueError for a malformed FEN or an illegal position (Stockfish can crash on those)
+    board = chess.Board(fen)
+    if not board.is_valid():
+        raise ValueError(f"illegal position: {board.status().name}")
+    return board
 
-def attacker_cost(board: chess.Board, square: int) -> int:
+
+def attacker_cost(board, square):
     # The king counts as the most expensive attacker, since it can never take a defended piece
     value = PIECE_VALUES[board.piece_type_at(square)]
     return value if value > 0 else 100
 
 
-def hanging_pieces(board: chess.Board, color: bool, include_pawns: bool = True) -> list[str]:
+def hanging_pieces(board, color, include_pawns=True):
     # A piece is hanging if the opponent attacks it and either nothing defends it,
     # or it is attacked by a cheaper piece (so even a trade loses material).
     # Simplification: ignores pinned attackers and defenders hiding behind other pieces.
     results = []
-
     for square, piece in board.piece_map().items():
         if piece.color != color or piece.piece_type == chess.KING:
             continue
@@ -138,19 +146,17 @@ def hanging_pieces(board: chess.Board, color: bool, include_pawns: bool = True) 
         if not attackers:
             continue
 
-        defenders = board.attackers(color, square)
-        if not defenders:
+        if not board.attackers(color, square):
             results.append(f"{describe(board, square)} (attacked and undefended)")
             continue
 
         cheapest = min(attackers, key=lambda sq: attacker_cost(board, sq))
         if attacker_cost(board, cheapest) < PIECE_VALUES[piece.piece_type]:
             results.append(f"{describe(board, square)} (attacked by the cheaper {describe(board, cheapest)})")
-
     return results
 
 
-def pinned_pieces(board: chess.Board, color: bool) -> list[str]:
+def pinned_pieces(board, color):
     # Pieces of `color` that cannot move off the line to their own king (absolute pins only)
     results = []
     king = board.king(color)
@@ -158,11 +164,8 @@ def pinned_pieces(board: chess.Board, color: bool) -> list[str]:
         return results
 
     for square, piece in board.piece_map().items():
-        if piece.color != color or piece.piece_type == chess.KING:
+        if piece.color != color or piece.piece_type == chess.KING or not board.is_pinned(color, square):
             continue
-        if not board.is_pinned(color, square):
-            continue
-
         # board.pin() gives the whole line through the king; the pinner is the enemy piece on that
         # line with nothing but our pinned piece between it and the king
         for pinner in chess.SquareSet(board.pin(color, square)):
@@ -170,11 +173,10 @@ def pinned_pieces(board: chess.Board, color: bool) -> list[str]:
             only_our_piece_between = board.occupied & chess.between(king, pinner) == chess.BB_SQUARES[square]
             if is_enemy and only_our_piece_between:
                 results.append(f"{describe(board, square)} is pinned to its king by the {describe(board, pinner)}")
-
     return results
 
 
-def fork_targets(board: chess.Board, square: int) -> list[int]:
+def fork_targets(board, square):
     # Call this right after a piece moved to `square`.
     # It is a fork if the piece now attacks two or more worthwhile targets at once:
     # the king, anything worth more than the forking piece, or an undefended piece (pawns are ignored).
@@ -190,21 +192,15 @@ def fork_targets(board: chess.Board, square: int) -> list[int]:
         victim = board.piece_at(target)
         if not victim or victim.color != enemy or victim.piece_type == chess.PAWN:
             continue
-
         is_king = victim.piece_type == chess.KING
         is_bigger = PIECE_VALUES[victim.piece_type] > PIECE_VALUES[piece.piece_type]
         is_undefended = not board.attackers(enemy, target)
         if is_king or is_bigger or is_undefended:
             targets.append(target)
-
     return targets if len(targets) >= 2 else []
 
 
-# ---------------------------------------------------------------------------
-# Facts from the engine lines
-# ---------------------------------------------------------------------------
-
-def line_facts(root: chess.Board, pv: list[chess.Move], plies: int) -> list[str]:
+def line_facts(root, pv, plies):
     # Play the first `plies` half-moves of an engine line and note what happens along the way
     board = root.copy(stack=False)
     side = root.turn
@@ -253,11 +249,10 @@ def line_facts(root: chess.Board, pv: list[chess.Move], plies: int) -> list[str]
         facts += [f"Then hanging: {h}" for h in hanging_pieces(board, color, include_pawns=False)]
     for color in chess.COLORS:
         facts += [f"Then pinned: {p}" for p in pinned_pieces(board, color)]
-
     return facts
 
 
-def find_threat(engine: chess.engine.SimpleEngine, board: chess.Board, depth: int) -> dict | None:
+def find_threat(engine, board, depth):
     # What would the opponent do if the side to move could skip its turn (a "null move")?
     # Comparing evals is misleading (skipping a turn also throws away our own chances),
     # so it only counts as a threat if the opponent's free move wins material or mates.
@@ -302,22 +297,17 @@ def find_threat(engine: chess.engine.SimpleEngine, board: chess.Board, depth: in
     }
 
 
-# ---------------------------------------------------------------------------
-# Building the fact sheet
-# ---------------------------------------------------------------------------
-
-def open_engine() -> chess.engine.SimpleEngine:
+def open_engine(threads=SINGLE_THREADS, hash_mb=SINGLE_HASH_MB):
     if not STOCKFISH_PATH:
         sys.exit("Stockfish not found. Install it with: brew install stockfish")
     engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
-    engine.configure({"Threads": THREADS, "Hash": HASH_MB})
+    engine.configure({"Threads": threads, "Hash": hash_mb})
     return engine
 
 
-def build_sheet(engine: chess.engine.SimpleEngine, fen: str, depth: int = DEFAULT_DEPTH,
-                lines: int = DEFAULT_LINES, plies: int = DEFAULT_PLIES, themes: list[str] | None = None) -> dict:
+def build_sheet(engine, fen, depth=DEFAULT_DEPTH, lines=DEFAULT_LINES, plies=DEFAULT_PLIES, themes=None):
     # Collects every fact as structured data. render_sheet() turns it into text.
-    board = chess.Board(fen)
+    board = checked_board(fen)
     side = board.turn
 
     sheet = {
@@ -325,6 +315,7 @@ def build_sheet(engine: chess.engine.SimpleEngine, fen: str, depth: int = DEFAUL
         "side_to_move": color_name(side),
         "phase": game_phase(board),
         "material": {"white": material(board, chess.WHITE), "black": material(board, chess.BLACK)},
+        "pieces": {"White": piece_list(board, chess.WHITE), "Black": piece_list(board, chess.BLACK)},
         "in_check": board.is_check(),
         "game_over": None,
         "depth": depth,
@@ -344,8 +335,7 @@ def build_sheet(engine: chess.engine.SimpleEngine, fen: str, depth: int = DEFAUL
         return sheet
 
     # Main analysis: the top `lines` moves, each with its continuation
-    infos = engine.analyse(board, chess.engine.Limit(depth=depth), multipv=lines)
-    for info in infos:
+    for info in engine.analyse(board, chess.engine.Limit(depth=depth), multipv=lines):
         pv = info.get("pv", [])
         if not pv:
             continue
@@ -356,17 +346,24 @@ def build_sheet(engine: chess.engine.SimpleEngine, fen: str, depth: int = DEFAUL
             "uci": [m.uci() for m in pv],
             "eval_white": format_score(info["score"].white()),
             "eval_side_to_move": format_score(score_for_side),
+            "mate_in": score_for_side.mate(),  # positive: side to move mates; negative: gets mated; None: no mate
             "win_percent": round(win_percent(score_for_side.score(mate_score=MATE_CP)), 1),
             "facts": line_facts(board, pv, plies),
         })
 
     # How much better is the best move than the second best?
     if len(sheet["lines"]) > 1:
-        gap = round(sheet["lines"][0]["win_percent"] - sheet["lines"][1]["win_percent"], 1)
-        sheet["gap"] = gap
-        if gap < GAP_SMALL:
+        first, second = sheet["lines"][0], sheet["lines"][1]
+        sheet["gap"] = round(first["win_percent"] - second["win_percent"], 1)
+        first_mates = (first["mate_in"] or 0) > 0
+        second_mates = (second["mate_in"] or 0) > 0
+        # A forced mate and a big but non-mating advantage both sit near 100 win%,
+        # so the win% gap alone would call them "close". Flag that case separately.
+        if first_mates and not second_mates:
+            sheet["gap_label"] = "only_mate"
+        elif sheet["gap"] < GAP_SMALL:
             sheet["gap_label"] = "small"
-        elif gap < GAP_LARGE:
+        elif sheet["gap"] < GAP_LARGE:
             sheet["gap_label"] = "moderate"
         else:
             sheet["gap_label"] = "large"
@@ -382,7 +379,7 @@ GAP_TEXT = {
 }
 
 
-def render_sheet(sheet: dict) -> str:
+def render_sheet(sheet):
     # Turns the structured sheet into the text the coach model will read
     white, black = sheet["material"]["white"], sheet["material"]["black"]
     if white == black:
@@ -392,6 +389,8 @@ def render_sheet(sheet: dict) -> str:
 
     out = [
         f"FEN: {sheet['fen']}",
+        f"White: {sheet['pieces']['White']}",
+        f"Black: {sheet['pieces']['Black']}",
         f"Side to move: {sheet['side_to_move']}",
         f"Phase: {sheet['phase']}",
         f"Material: White {white}, Black {black} ({balance})",
@@ -410,7 +409,10 @@ def render_sheet(sheet: dict) -> str:
         out.append(f"{i}. {line['move']} ({line['eval_white']}): {line['san']}")
         out += [f"   - {fact}" for fact in line["facts"]]
 
-    if sheet["gap"] is not None:
+    if sheet["gap_label"] == "only_mate":
+        mate_in = sheet["lines"][0]["mate_in"]
+        out.append(f"Gap between line 1 and line 2: only line 1 forces mate (mate in {mate_in}); line 2 does not")
+    elif sheet["gap"] is not None:
         out.append(f"Gap between line 1 and line 2: {sheet['gap']} win% points ({GAP_TEXT[sheet['gap_label']]})")
 
     # What the opponent is threatening right now
@@ -434,16 +436,49 @@ def render_sheet(sheet: dict) -> str:
     return "\n".join(out)
 
 
-def fact_sheet(fen: str, depth: int = DEFAULT_DEPTH, lines: int = DEFAULT_LINES, plies: int = DEFAULT_PLIES) -> str:
+def fact_sheet(fen, depth=DEFAULT_DEPTH, lines=DEFAULT_LINES, plies=DEFAULT_PLIES):
     # One-call version: opens Stockfish, builds the sheet, returns the text.
-    # For many positions, open the engine once and call build_sheet() yourself instead.
+    # For many positions use run_batch() instead.
     with open_engine() as engine:
         return render_sheet(build_sheet(engine, fen, depth, lines, plies))
 
 
-# ---------------------------------------------------------------------------
-# Command line
-# ---------------------------------------------------------------------------
+# Batch mode: each worker process keeps its own single-threaded engine for its whole life.
+# Stockfish exits by itself when its worker process ends, so there is no explicit quit.
+worker_engine = None
+
+
+def start_worker():
+    global worker_engine
+    worker_engine = open_engine(WORKER_THREADS, WORKER_HASH_MB)
+
+
+def worker_sheet(fen, depth, lines, plies):
+    global worker_engine
+    try:
+        sheet = build_sheet(worker_engine, fen, depth, lines, plies)
+        sheet["text"] = render_sheet(sheet)
+        return sheet
+    except Exception as e:
+        # Record the problem and keep the batch going; restart the engine if it died
+        if isinstance(e, chess.engine.EngineTerminatedError):
+            worker_engine = open_engine(WORKER_THREADS, WORKER_HASH_MB)
+        return {"fen": fen, "error": f"{type(e).__name__}: {e}"}
+
+
+def run_batch(input_path, output_path, workers=WORKERS, depth=DEFAULT_DEPTH, lines=DEFAULT_LINES, plies=DEFAULT_PLIES):
+    with open(input_path) as f:
+        fens = [line.strip() for line in f if line.strip()]
+
+    job = partial(worker_sheet, depth=depth, lines=lines, plies=plies)
+    errors = 0
+    with Pool(workers, initializer=start_worker) as pool, open(output_path, "w") as out:
+        for done, sheet in enumerate(pool.imap(job, fens, chunksize=4), 1):
+            out.write(json.dumps(sheet) + "\n")
+            errors += "error" in sheet
+            if done % 100 == 0 or done == len(fens):
+                print(f"{done}/{len(fens)} positions, {errors} errors", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description="Print the Stockfish fact sheet for a chess position")
@@ -451,16 +486,20 @@ def main():
     parser.add_argument("--depth", type=int, default=DEFAULT_DEPTH, help=f"Stockfish search depth (default {DEFAULT_DEPTH})")
     parser.add_argument("--lines", type=int, default=DEFAULT_LINES, help=f"number of candidate moves (default {DEFAULT_LINES})")
     parser.add_argument("--plies", type=int, default=DEFAULT_PLIES, help=f"half-moves shown per line (default {DEFAULT_PLIES})")
+    parser.add_argument("--input", help="batch mode: text file with one FEN per line")
+    parser.add_argument("--output", default="sheets.jsonl", help="batch mode: output JSONL file (default sheets.jsonl)")
+    parser.add_argument("--workers", type=int, default=WORKERS, help=f"batch mode: parallel engines (default {WORKERS})")
     args = parser.parse_args()
+
+    if args.input:
+        run_batch(args.input, args.output, args.workers, args.depth, args.lines, args.plies)
+        return
 
     # Check the FEN before starting the engine, so mistakes give a clear message
     try:
-        board = chess.Board(args.fen)
+        checked_board(args.fen)
     except ValueError as e:
         parser.error(f"invalid FEN: {e}")
-    if not board.is_valid():
-        parser.error(f"illegal position: {board.status().name}")
-
     print(fact_sheet(args.fen, args.depth, args.lines, args.plies))
 
 
