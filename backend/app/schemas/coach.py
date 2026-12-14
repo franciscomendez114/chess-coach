@@ -41,7 +41,7 @@ class Position(BaseModel):
 
     @model_validator(mode="after")
     def check(self) -> "Position":
-        start = chess.Board(self.initial_fen) if self.initial_fen else chess.Board()
+        start = self.start()
         if not start.is_valid():
             raise ValueError("initial position is not valid")
         claimed = chess.Board(self.fen)
@@ -51,9 +51,11 @@ class Position(BaseModel):
             raise ValueError("fen does not match the position reached by moves")
         return self
 
+    def start(self) -> chess.Board:
+        return chess.Board(self.initial_fen) if self.initial_fen else chess.Board()
+
     def board(self) -> chess.Board:
-        start = chess.Board(self.initial_fen) if self.initial_fen else chess.Board()
-        return replay(start, self.moves)
+        return replay(self.start(), self.moves)
 
 
 class Analysis(BaseModel):

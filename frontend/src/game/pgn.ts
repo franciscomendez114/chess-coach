@@ -1,5 +1,5 @@
 import { Chess } from "chess.js";
-import { addMove, createTree, moveNumber, node, START_FEN, type Tree } from "./tree";
+import { addMove, createTree, moveNumber, node, START_FEN, startFen, type Tree } from "./tree";
 
 export interface ParsedGame {
   headers: Record<string, string>;
@@ -98,7 +98,7 @@ export function validFen(fen: string): string {
 }
 
 export function toPgn(headers: Record<string, string>, tree: Tree): string {
-  const rootFen = node(tree, tree.root).fen;
+  const rootFen = startFen(tree);
   const all: Record<string, string> = { ...headers };
   if (rootFen !== START_FEN) Object.assign(all, { SetUp: "1", FEN: rootFen });
   const tags = Object.entries(all).map(

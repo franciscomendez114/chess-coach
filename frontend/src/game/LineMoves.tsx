@@ -1,10 +1,10 @@
-import { showPath, useApp } from "../store";
-import { describeLine, node, pathTo } from "./tree";
+import { currentPath, showPath, useApp } from "../store";
+import { describeLine, startFen } from "./tree";
 
 /** Notation where every move can be clicked to see it on the board. */
 export function LineMoves({ from, moves }: { from: string[]; moves: string[] }) {
-  const rootFen = useApp((s) => node(s.session.tree, s.session.tree.root).fen);
-  const here = useApp((s) => pathTo(s.session.tree, s.session.current).join(" "));
+  const rootFen = useApp((s) => startFen(s.session.tree));
+  const here = useApp(currentPath);
   return (
     <span className="line-moves">
       {describeLine(rootFen, from, moves).map((move, i) => {
@@ -13,7 +13,7 @@ export function LineMoves({ from, moves }: { from: string[]; moves: string[] }) 
           <button
             type="button"
             key={i}
-            aria-current={here === path.join(" ") || undefined}
+            aria-current={here === path.join() || undefined}
             onClick={() => showPath(path)}
           >
             {move.number}

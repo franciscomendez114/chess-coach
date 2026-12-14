@@ -37,6 +37,18 @@ export function playUci(chess: Chess, uci: string): Move {
   return chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
 }
 
+/** The board after `moves`. Throws if one is illegal. */
+export function replay(rootFen: string, moves: string[]): Chess {
+  const chess = new Chess(rootFen);
+  for (const uci of moves) playUci(chess, uci);
+  return chess;
+}
+
+/** The position the tree starts from. */
+export const startFen = (tree: Tree): string => node(tree, tree.root).fen;
+
+export const whiteToMove = (fen: string): boolean => fen.split(" ")[1] !== "b";
+
 /** Adds a move after `parent`, or finds it if it is already there. Throws if illegal. */
 export function addMove(tree: Tree, parent: string, uci: string, game = false): [Tree, string] {
   const from = node(tree, parent);
@@ -130,9 +142,8 @@ export function removeVariation(tree: Tree, id: string): [Tree, string] {
 
 /** "17." before a White move, "17..." before a Black one. Takes the position before the move. */
 export function moveNumber(fenBefore: string): { text: string; white: boolean } {
-  const fields = fenBefore.split(" ");
-  const white = fields[1] !== "b";
-  return { text: `${fields[5] ?? 1}${white ? "." : "..."}`, white };
+  const white = whiteToMove(fenBefore);
+  return { text: `${fenBefore.split(" ")[5] ?? 1}${white ? "." : "..."}`, white };
 }
 
 /** How a position is named in conversation, such as "17...Be6" or "the starting position". */
@@ -156,8 +167,7 @@ export function describeLine(rootFen: string, from: string[], moves: string[]): 
   if (cached) return cached;
   const result: LineMove[] = [];
   try {
-    const chess = new Chess(rootFen);
-    for (const uci of from) playUci(chess, uci);
+    const chess = replay(rootFen, from);
     for (const uci of moves) {
       const { text, white } = moveNumber(chess.fen());
       const { san } = playUci(chess, uci);

@@ -1,5 +1,5 @@
 import { Chess, type Move } from "chess.js";
-import { playUci } from "./tree";
+import { replay } from "./tree";
 
 /** A line already shown in the conversation. */
 export interface ShownLine {
@@ -72,6 +72,10 @@ export function resolveMentions(
   );
   const focusAfter = focus && [...focus.from, focus.moves[0]!];
   const parent = current.length ? current.slice(0, -1) : undefined;
+  const deeper = focus
+    ? focus.moves.slice(1).map((_, i) => [...focus.from, ...focus.moves.slice(0, i + 2)])
+    : [];
+  const movedOn = focus && current.length > focus.from.length;
 
   const mentions: Mention[] = [];
   const unresolved: string[] = [];
@@ -85,8 +89,6 @@ export function resolveMentions(
 
     const previous = mentions.at(-1);
     const previousAfter = previous && [...previous.path, previous.move];
-    const deeper = focus ? focus.moves.slice(1).map((_, i) => [...focus.from, ...focus.moves.slice(0, i + 2)]) : [];
-    const movedOn = focus && current.length > focus.from.length;
 
     let order: (string[] | undefined)[];
     if (replying) {
@@ -101,8 +103,7 @@ export function resolveMentions(
 
     const find = (path: string[] | undefined): Mention | null => {
       if (!path) return null;
-      const chess = new Chess(rootFen);
-      for (const uci of path) playUci(chess, uci);
+      const chess = replay(rootFen, path);
       const toMove = chess.turn() === "w" ? "white" : "black";
       if (side && side !== toMove) return null;
       const move = matchMove(chess.fen(), text);
@@ -111,8 +112,7 @@ export function resolveMentions(
 
     // "Why is Be6 good?" asked while looking at the position after Be6.
     const played = !previous && parent ? find(parent) : null;
-    const justPlayed = played?.move === current.at(-1) ? played : null;
-    let found = justPlayed;
+    let found = played?.move === current.at(-1) ? played : null;
     for (const path of order) {
       if (found) break;
       found = find(path);

@@ -11,6 +11,7 @@ import { flip, step, useApp } from "./store";
 
 const SIDEBAR = "chess-coach:sidebar";
 const narrow = window.matchMedia("(max-width: 1160px)");
+const startsOpen = () => !narrow.matches && localStorage.getItem(SIDEBAR) !== "closed";
 
 const KEYS: Record<string, () => void> = {
   ArrowLeft: () => step("back"),
@@ -41,9 +42,7 @@ export function App() {
   const [tab, setTab] = useState<"coach" | "moves">("coach");
 
   const [overlay, setOverlay] = useState(narrow.matches);
-  const [sidebar, setSidebar] = useState(
-    () => !narrow.matches && localStorage.getItem(SIDEBAR) !== "closed",
-  );
+  const [sidebar, setSidebar] = useState(startsOpen);
 
   const toggleSidebar = () => {
     setSidebar(!sidebar);
@@ -53,7 +52,7 @@ export function App() {
   useEffect(() => {
     const onResize = () => {
       setOverlay(narrow.matches);
-      setSidebar(!narrow.matches && localStorage.getItem(SIDEBAR) !== "closed");
+      setSidebar(startsOpen());
     };
     narrow.addEventListener("change", onResize);
     return () => narrow.removeEventListener("change", onResize);

@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useAppearance } from "../appearance/appearance";
 import { LineMoves } from "../game/LineMoves";
-import { describeLine, hasGame, node, pathTo, positionName } from "../game/tree";
-import { ask, checkCoach, currentNode, retry, showPath, stopAnswer, useApp } from "../store";
+import { describeLine, hasGame, positionName, startFen, whiteToMove } from "../game/tree";
+import { ask, checkCoach, currentNode, currentPath, retry, showPath, stopAnswer, useApp } from "../store";
 import type { Message } from "./types";
 
 export function CoachPanel() {
@@ -43,7 +43,7 @@ export function CoachPanel() {
   const starters = [
     "What's going on here?",
     at.san && `Why ${at.san}?`,
-    `What should ${at.fen.split(" ")[1] === "w" ? "White" : "Black"} play?`,
+    `What should ${whiteToMove(at.fen) ? "White" : "Black"} play?`,
     "Give me a hint",
     hasGame(tree) && "Where did this game go wrong?",
   ].filter((q): q is string => Boolean(q));
@@ -104,8 +104,8 @@ export function CoachPanel() {
 }
 
 function MessageView({ message, showPosition }: { message: Message; showPosition: boolean }) {
-  const rootFen = useApp((s) => node(s.session.tree, s.session.tree.root).fen);
-  const here = useApp((s) => pathTo(s.session.tree, s.session.current).join());
+  const rootFen = useApp((s) => startFen(s.session.tree));
+  const here = useApp(currentPath);
   const { path, parts, status } = message;
 
   if (message.role === "player") {
@@ -129,7 +129,7 @@ function MessageView({ message, showPosition }: { message: Message; showPosition
   }
 
   return (
-    <div className="coach-message" aria-live="polite" aria-busy={status !== "done" && status !== "error"}>
+    <div aria-live="polite" aria-busy={status !== "done" && status !== "error"}>
       {parts.length > 0 && (
         <div className="prose">
           {parts.map((part, i) =>

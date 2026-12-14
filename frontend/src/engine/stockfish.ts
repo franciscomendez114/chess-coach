@@ -1,4 +1,5 @@
-import { parseInfo, type Analysis } from "./score";
+import { whiteToMove } from "../game/tree";
+import { NO_ANALYSIS, parseInfo, type Analysis } from "./score";
 
 const SCRIPT = `${import.meta.env.BASE_URL}engine/stockfish-19-lite-single.js`;
 
@@ -30,7 +31,7 @@ export class Engine {
   analyse(job: Job): Promise<Analysis> {
     return new Promise((resolve, reject) => {
       if (this.failed) return reject(this.failed);
-      if (job.signal?.aborted) return resolve({ depth: 0, lines: [] });
+      if (job.signal?.aborted) return resolve(NO_ANALYSIS);
       const pending = { ...job, resolve, reject };
       job.signal?.addEventListener("abort", () => this.abort(pending), { once: true });
       if (job.urgent) {
@@ -68,7 +69,7 @@ export class Engine {
     const index = this.queue.indexOf(job);
     if (index >= 0) {
       this.queue.splice(index, 1);
-      job.resolve({ depth: 0, lines: [] });
+      job.resolve(NO_ANALYSIS);
     }
   }
 
@@ -76,7 +77,7 @@ export class Engine {
     if (!this.ready || this.active) return;
     const job = this.queue.shift();
     if (!job) return;
-    this.active = { job, analysis: { depth: 0, lines: [] } };
+    this.active = { job, analysis: NO_ANALYSIS };
     this.send(`setoption name MultiPV value ${job.lines ?? 1}`);
     this.send(`position fen ${job.fen}`);
     this.send(`go depth ${job.depth}${job.only ? ` searchmoves ${job.only}` : ""}`);
@@ -94,7 +95,7 @@ export class Engine {
       job.resolve(analysis);
       return this.next();
     }
-    const info = parseInfo(text, job.fen.split(" ")[1] !== "b");
+    const info = parseInfo(text, whiteToMove(job.fen));
     if (!info) return;
     const lines = [...analysis.lines];
     lines[info.rank - 1] = info.line;

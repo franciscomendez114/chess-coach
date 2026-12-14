@@ -6,7 +6,7 @@ but it has templates rather than understanding. It exists to exercise the whole 
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 
 import chess
 
@@ -115,7 +115,7 @@ def compose(request: CoachRequest) -> list[CoachEvent]:
         _unresolved(script, request)
     elif MISTAKES.search(question):
         _mistakes(script, request)
-    elif CHALLENGE.search(question) and (moves := _last_line(request)):
+    elif CHALLENGE.search(question) and (moves := next(_shown_from(request, request.position), None)):
         _defend(script, request, moves)
     elif request.position.board().is_game_over():
         _game_over(script, request)
@@ -282,6 +282,14 @@ def _explore(script: Script, ref: Reference) -> None:
     )
 
 
+def _shown_from(request: CoachRequest, position: Position) -> Iterator[list[str]]:
+    """Lines the coach has shown from a position, most recent answer first."""
+    for turn in reversed(request.conversation):
+        for line in turn.lines if turn.role == "coach" else []:
+            if line.from_moves == position.moves and line.moves:
+                yield line.moves
+
+
 def _rival(request: CoachRequest, ref: Reference) -> Reference | None:
     """The move to compare against: the one under discussion, else the engine's choice."""
 
@@ -289,12 +297,9 @@ def _rival(request: CoachRequest, ref: Reference) -> Reference | None:
         return ref.model_copy(update={"move": line.moves[0], "line": line})
 
     lines = {line.moves[0]: line for line in ref.alternatives}
-    for turn in reversed(request.conversation):
-        for shown in turn.lines if turn.role == "coach" else []:
-            if shown.from_moves == ref.position.moves and shown.moves:
-                move = shown.moves[0]
-                if move != ref.move and move in lines:
-                    return as_reference(lines[move])
+    for move, *_ in _shown_from(request, ref.position):
+        if move != ref.move and move in lines:
+            return as_reference(lines[move])
     other = _other(ref.alternatives, ref.move)
     return as_reference(other) if other else None
 
@@ -386,15 +391,6 @@ def _moment(script: Script, board: chess.Board, moment: Moment) -> None:
     _show(script, moment.position, moment.best, 4)
     script.say(".")
     script.say(facts.describe_move(board, _first(moment.best)))
-
-
-def _last_line(request: CoachRequest) -> list[str] | None:
-    """The line most recently shown for the current position."""
-    for turn in reversed(request.conversation):
-        for line in turn.lines if turn.role == "coach" else []:
-            if line.from_moves == request.position.moves and line.moves:
-                return line.moves
-    return None
 
 
 def _defend(script: Script, request: CoachRequest, moves: list[str]) -> None:

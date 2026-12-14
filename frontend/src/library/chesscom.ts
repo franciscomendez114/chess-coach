@@ -16,6 +16,12 @@ export interface ChessComMonth {
   games: ChessComGame[];
 }
 
+const UNREACHABLE = "The server isn't reachable, so Chess.com games can't be loaded.";
+
+/** "2024-02" as a person would write it. */
+export const monthName = (month: string) =>
+  new Date(`${month}-15T12:00`).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+
 /** Reads one month of games, the latest by default. `refresh` skips the server's cache. */
 export async function fetchMonth(
   username: string,
@@ -29,14 +35,10 @@ export async function fetchMonth(
   try {
     response = await fetch(`/api/games/chesscom/${encodeURIComponent(username)}?${query}`);
   } catch {
-    throw new Error("The server isn't reachable, so Chess.com games can't be loaded.");
+    throw new Error(UNREACHABLE);
   }
   if (response.ok) return (await response.json()) as ChessComMonth;
   if (response.status === 422) throw new Error("That doesn't look like a Chess.com username.");
   const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
-  throw new Error(
-    typeof body?.detail === "string"
-      ? body.detail
-      : "The server isn't reachable, so Chess.com games can't be loaded.",
-  );
+  throw new Error(typeof body?.detail === "string" ? body.detail : UNREACHABLE);
 }

@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from "react";
 import { openBoard, openPgn } from "../store";
 import { openChessComGame, perspective } from "./account";
-import { fetchMonth, type ChessComGame, type ChessComMonth } from "./chesscom";
+import { fetchMonth, monthName, type ChessComGame, type ChessComMonth } from "./chesscom";
 
-export const longDate = (time: number) =>
+const longDate = (time: number) =>
   new Date(time).toLocaleDateString(undefined, { dateStyle: "medium" });
 
 export function ChessComPane({ onOpen }: { onOpen: () => void }) {
@@ -70,10 +70,7 @@ export function ChessComPane({ onOpen }: { onOpen: () => void }) {
           >
             {data.months.map((m) => (
               <option key={m} value={m}>
-                {new Date(`${m}-15T12:00`).toLocaleDateString(undefined, {
-                  month: "long",
-                  year: "numeric",
-                })}
+                {monthName(m)}
               </option>
             ))}
           </select>

@@ -1,4 +1,4 @@
-import { openDB, type DBSchema } from "idb";
+import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import type { Message } from "../coach/types";
 import type { Review } from "../engine/review";
 import { START_FEN, type Tree } from "../game/tree";
@@ -23,12 +23,22 @@ interface Schema extends DBSchema {
   sessions: { key: string; value: Session; indexes: { updatedAt: number } };
 }
 
-const db = () =>
-  openDB<Schema>("chess-coach", 1, {
-    upgrade(database) {
-      database.createObjectStore("sessions", { keyPath: "id" }).createIndex("updatedAt", "updatedAt");
-    },
-  });
+let connection: Promise<IDBPDatabase<Schema>> | undefined;
+const forget = () => (connection = undefined);
+
+/** One shared connection. If it fails or closes, the next call opens another. */
+function db() {
+  if (!connection) {
+    connection = openDB<Schema>("chess-coach", 1, {
+      upgrade(database) {
+        database.createObjectStore("sessions", { keyPath: "id" }).createIndex("updatedAt", "updatedAt");
+      },
+      terminated: forget,
+    });
+    connection.catch(forget);
+  }
+  return connection;
+}
 
 export async function saveSession(session: Session): Promise<void> {
   await (await db()).put("sessions", session);

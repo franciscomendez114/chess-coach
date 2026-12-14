@@ -69,6 +69,10 @@ export function Sidebar({ overlay, onClose, onAdd, onAppearance }: Props) {
     clampWidth(Number(localStorage.getItem(WIDTH)) || DEFAULT_WIDTH),
   );
 
+  /** Gets out of the way once something is chosen, if it covers the page. */
+  const dismiss = () => {
+    if (overlay) onClose();
+  };
   const resize = (next: number) => {
     const clamped = clampWidth(next);
     setWidth(clamped);
@@ -128,11 +132,11 @@ export function Sidebar({ overlay, onClose, onAdd, onAppearance }: Props) {
           <AddMenu
             onBoard={() => {
               openBoard();
-              if (overlay) onClose();
+              dismiss();
             }}
             onPane={(pane) => {
               onAdd(pane);
-              if (overlay) onClose();
+              dismiss();
             }}
           />
         </div>
@@ -148,7 +152,7 @@ export function Sidebar({ overlay, onClose, onAdd, onAppearance }: Props) {
           />
         )}
         {view === "recent" ? (
-          <RecentGames search={needle} onOpen={() => overlay && onClose()} />
+          <RecentGames search={needle} onOpen={dismiss} />
         ) : (
           <div className="sidebar-list">
             {found.length === 0 && (
@@ -176,7 +180,7 @@ export function Sidebar({ overlay, onClose, onAdd, onAppearance }: Props) {
                           title={title}
                           onClick={() => {
                             if (s.id !== current) openSession(s);
-                            if (overlay) onClose();
+                            dismiss();
                           }}
                         >
                           <strong>{title}</strong>
@@ -212,7 +216,7 @@ export function Sidebar({ overlay, onClose, onAdd, onAppearance }: Props) {
           className="appearance-open"
           onClick={() => {
             onAppearance();
-            if (overlay) onClose();
+            dismiss();
           }}
         >
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">

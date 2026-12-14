@@ -1,5 +1,5 @@
 import { Chess } from "chess.js";
-import type { Node } from "../game/tree";
+import { whiteToMove, type Node } from "../game/tree";
 import { winPercent, type Line } from "./score";
 
 export type Severity = "inaccuracy" | "mistake" | "blunder";
@@ -36,7 +36,7 @@ export function evaluationOf(line: Line): Evaluation {
   return { win: winPercent(line.score), best: line };
 }
 
-export function severityOf(drop: number): Severity | null {
+function severityOf(drop: number): Severity | null {
   return drop >= 15 ? "blunder" : drop >= 10 ? "mistake" : drop >= 5 ? "inaccuracy" : null;
 }
 
@@ -49,7 +49,7 @@ export function findMoments(line: Node[], review: Review): Moment[] {
     const a = review[before.id];
     const b = review[after.id];
     if (!a || !b || a.best?.moves[0] === after.uci) continue;
-    const white = before.fen.split(" ")[1] === "w";
+    const white = whiteToMove(before.fen);
     const winBefore = white ? a.win : 100 - a.win;
     const winAfter = white ? b.win : 100 - b.win;
     const severity = severityOf(winBefore - winAfter);

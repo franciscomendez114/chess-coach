@@ -14,6 +14,8 @@ export interface Analysis {
   lines: Line[];
 }
 
+export const NO_ANALYSIS: Analysis = { depth: 0, lines: [] };
+
 /** White's winning chances in percent, using the curve Lichess fitted to real games. */
 export function winPercent(score: Score): number {
   if (score.type === "mate") return score.value > 0 ? 100 : 0;

@@ -1,15 +1,14 @@
-import { Chess } from "chess.js";
 import { create } from "zustand";
 import { askCoach, coachName, CoachOffline } from "./coach/client";
 import type { CoachRequest, Message, Part, PositionPayload } from "./coach/types";
 import { criticalMoments, evaluateEnd, evaluationOf, findMoments } from "./engine/review";
-import type { Analysis } from "./engine/score";
+import { NO_ANALYSIS, type Analysis } from "./engine/score";
 import { Engine, type Job } from "./engine/stockfish";
 import { parsePgn, toPgn, validFen, type ParsedGame } from "./game/pgn";
 import { resolveMentions } from "./game/resolve";
 import {
-  addMove, addPath, createTree, describeLine, gameAncestor, gameLine, hasGame, node, pathTo,
-  playUci, removeVariation,
+  addMove, addPath, createTree, describeLine, gameAncestor, gameLine, hasGame, lineFrom, node,
+  pathTo, removeVariation, replay, startFen, type Tree,
 } from "./game/tree";
 import { deleteSession, isBlank, listSessions, saveSession, type Session } from "./library/db";
 
@@ -63,7 +62,7 @@ export const useApp = create<State>()(() => ({
   ready: false,
   saveFailed: false,
   showEngine: true,
-  live: { fen: "", depth: 0, lines: [] },
+  live: { fen: "", ...NO_ANALYSIS },
   engineError: null,
   reviewed: null,
   coach: null,
@@ -75,6 +74,16 @@ const set = useApp.setState;
 
 export const currentNode = (s: State) => node(s.session.tree, s.session.current);
 
+let lastPath: { tree: Tree; current: string; key: string } | null = null;
+
+/** The moves to the position on the board, joined for comparing. Every clickable line reads this. */
+export function currentPath({ session: { tree, current } }: State): string {
+  if (lastPath?.tree !== tree || lastPath.current !== current) {
+    lastPath = { tree, current, key: pathTo(tree, current).join() };
+  }
+  return lastPath.key;
+}
+
 function patch(change: Partial<Session>) {
   set((s) => ({ session: { ...s.session, ...change, updatedAt: Date.now() } }));
 }
@@ -84,7 +93,7 @@ function look(change: Partial<Pick<Session, "current" | "orientation">>) {
   set((s) => ({ session: { ...s.session, ...change } }));
 }
 
-function moveTo(tree: Session["tree"], current: string) {
+function moveTo(tree: Tree, current: string) {
   if (tree === get().session.tree) look({ current });
   else patch({ tree, current });
 }
@@ -101,11 +110,7 @@ export function step(direction: "back" | "forward" | "start" | "end") {
   if (direction === "back" && at.parent) goTo(at.parent);
   if (direction === "forward" && at.children[0]) goTo(at.children[0]);
   if (direction === "start") goTo(tree.root);
-  if (direction === "end") {
-    let last = at;
-    while (last.children[0]) last = node(tree, last.children[0]);
-    goTo(last.id);
-  }
+  if (direction === "end") goTo(lineFrom(tree, current).at(-1)!.id);
 }
 
 /** Plays a legal move from the current position, branching if it differs from the game. */
@@ -166,17 +171,13 @@ export function openBoard(fen?: string) {
   openSession(boardSession(fen && validFen(fen)));
 }
 
-/** Opens the first game in a PGN and saves the rest. Returns how many there were. */
-export async function openPgn(
-  text: string,
-  extra: Partial<Session> = {},
-): Promise<number> {
+/** Opens the first game in a PGN and saves the rest. */
+export async function openPgn(text: string, extra: Partial<Session> = {}): Promise<void> {
   const games = parsePgn(text).filter((g) => gameLine(g.tree).length > 1 || g.headers.FEN);
   if (!games.length) throw new Error("There are no moves in that PGN.");
   const [first, ...rest] = games.map((game) => createSession(game, extra));
   for (const session of rest) await store(session);
   openSession(first!);
-  return games.length;
 }
 
 // --- Engine ---------------------------------------------------------------------
@@ -194,7 +195,7 @@ async function analyseLive(fen: string) {
   liveJob?.abort();
   const job = (liveJob = new AbortController());
   const known = cache.get(fen);
-  set({ live: { fen, ...(known ?? { depth: 0, lines: [] }) } });
+  set({ live: { fen, ...(known ?? NO_ANALYSIS) } });
   if (!get().showEngine || (known && known.depth >= LIVE_DEPTH) || evaluateEnd(fen)) return;
 
   let latest: Analysis | null = null;
@@ -276,7 +277,7 @@ export async function ask(question: string, at?: string[]) {
   if (get().asking || !question.trim()) return;
   const { tree, current, messages } = get().session;
   const path = at ?? pathTo(tree, current);
-  const fen = positionFen(node(tree, tree.root).fen, path);
+  const fen = replay(startFen(tree), path).fen();
   const base = { path, fen, parts: [] as Part[] };
   const text = question.trim();
   const answer: Message = { ...base, id: uid(), role: "coach", status: "checking" };
@@ -353,16 +354,10 @@ function append(parts: Part[], text: string): Part[] {
     : [...parts, { type: "text", text }];
 }
 
-function positionFen(rootFen: string, path: string[]): string {
-  const chess = new Chess(rootFen);
-  for (const uci of path) playUci(chess, uci);
-  return chess.fen();
-}
-
 async function analyseFor(job: Omit<Job, "depth">): Promise<Analysis> {
   const known = job.only ? undefined : cache.get(job.fen);
   if (known && known.depth >= COACH_DEPTH) return known;
-  if (evaluateEnd(job.fen)) return { depth: 0, lines: [] };
+  if (evaluateEnd(job.fen)) return NO_ANALYSIS;
   return workEngine.analyse({ ...job, depth: COACH_DEPTH, urgent: true });
 }
 
@@ -374,8 +369,8 @@ async function buildRequest(
 ): Promise<CoachRequest> {
   const { session } = get();
   const { tree, headers } = session;
-  const rootFen = node(tree, tree.root).fen;
-  const position = (moves: string[], fen = positionFen(rootFen, moves)): PositionPayload => ({
+  const rootFen = startFen(tree);
+  const position = (moves: string[], fen = replay(rootFen, moves).fen()): PositionPayload => ({
     fen,
     initial_fen: rootFen,
     moves,
@@ -386,7 +381,7 @@ async function buildRequest(
   const shown = (lastAnswer?.parts ?? []).filter((p) => p.type === "line");
   const { mentions, unresolved } = resolveMentions(question, rootFen, path, shown);
 
-  let analysis: Analysis = { depth: 0, lines: [] };
+  let analysis = NO_ANALYSIS;
   const references: CoachRequest["references"] = [];
   try {
     analysis = await analyseFor({ fen: here.fen, lines: LIVE_LINES, signal });
@@ -444,7 +439,7 @@ async function buildRequest(
   };
 }
 
-export function plainText(message: Message, rootFen: string): string {
+function plainText(message: Message, rootFen: string): string {
   return message.parts
     .map((part) =>
       part.type === "text"

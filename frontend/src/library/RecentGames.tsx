@@ -4,9 +4,8 @@ import {
   connect, disconnect, earlierMonth, loadEarlier, openChessComGame, perspective, refreshGames,
   useAccount,
 } from "./account";
+import { monthName } from "./chesscom";
 
-const monthName = (month: string) =>
-  new Date(`${month}-15T12:00`).toLocaleDateString(undefined, { month: "long", year: "numeric" });
 const shortDate = (seconds: number) => {
   const date = new Date(seconds * 1000);
   const thisYear = date.getFullYear() === new Date().getFullYear();

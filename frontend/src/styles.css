@@ -532,6 +532,17 @@ main {
 }
 .tabs {
   display: none;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tabs button {
+  background: none;
+  color: var(--dim);
+}
+.tabs [aria-pressed="true"] {
+  background: var(--raised);
+  color: var(--ink);
 }
 
 /* Board */
@@ -1064,19 +1075,6 @@ main {
 .dialog-head h2 {
   font: 600 24px/1.2 var(--reading);
 }
-.tabs {
-  gap: 4px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.tabs button {
-  background: none;
-  color: var(--dim);
-}
-.tabs [aria-pressed="true"] {
-  background: var(--raised);
-  color: var(--ink);
-}
 .dialog-pane {
   flex: 1;
   overflow-y: auto;
@@ -1350,11 +1348,9 @@ h3 + .choices {
     position: sticky;
     top: 0;
     z-index: 5;
+    gap: 5px;
     padding-block: 4px;
     background: var(--ground);
-  }
-  .board-row {
-    gap: 5px;
   }
   .controls > button {
     height: 44px;

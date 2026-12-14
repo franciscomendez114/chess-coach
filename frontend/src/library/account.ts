@@ -54,12 +54,27 @@ async function load(username: string, month?: string, refresh = false) {
 
 export const earlierMonth = ({ months, loaded }: Account) => months.find((m) => !loaded.includes(m));
 
+/** Shows progress while `work` runs and keeps its error, unless the account changes meanwhile. */
+async function during(
+  status: "loading" | "earlier",
+  username: string,
+  work: () => Promise<void>,
+) {
+  set({ status, error: null });
+  try {
+    await work();
+  } catch (e) {
+    if (get().username === username) set({ error: (e as Error).message });
+  } finally {
+    if (get().username === username) set({ status: "idle" });
+  }
+}
+
 /** Looks for new games. Early in a month, also reaches back so the list is not nearly empty. */
 export async function refreshGames(force = false) {
   const { username, status } = get();
   if (!username || status !== "idle") return;
-  set({ status: "loading", error: null });
-  try {
+  await during("loading", username, async () => {
     await load(username, undefined, force);
     while (
       get().username === username &&
@@ -71,25 +86,14 @@ export async function refreshGames(force = false) {
       await load(username, month);
     }
     if (get().username === username) set({ checkedAt: Date.now() });
-  } catch (e) {
-    if (get().username === username) set({ error: (e as Error).message });
-  } finally {
-    if (get().username === username) set({ status: "idle" });
-  }
+  });
 }
 
 export async function loadEarlier() {
   const { username, status } = get();
   const month = earlierMonth(get());
   if (!username || !month || status !== "idle") return;
-  set({ status: "earlier", error: null });
-  try {
-    await load(username, month);
-  } catch (e) {
-    if (get().username === username) set({ error: (e as Error).message });
-  } finally {
-    if (get().username === username) set({ status: "idle" });
-  }
+  await during("earlier", username, () => load(username, month));
 }
 
 /** Remembers a username once Chess.com confirms it. Throws a readable error otherwise. */

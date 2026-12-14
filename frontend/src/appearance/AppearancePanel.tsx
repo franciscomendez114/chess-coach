@@ -54,7 +54,7 @@ export function AppearancePanel({ onClose }: { onClose: () => void }) {
           <Choices setting="bubble" label="Your messages" />
           <Choices setting="chatFont" label="Coach's font" />
           <Choices setting="chatSize" label="Text size" />
-          <button type="button" className="reset" onClick={resetAppearance}>
+          <button type="button" onClick={resetAppearance}>
             Reset to defaults
           </button>
         </>

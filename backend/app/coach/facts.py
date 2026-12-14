@@ -86,6 +86,11 @@ def capturable(board: chess.Board, by: chess.Color) -> dict[chess.Square, int]:
     return result
 
 
+def serious(danger: dict[chess.Square, int]) -> list[chess.Square]:
+    """Squares from `capturable` where more than a pawn is at stake, biggest loss first."""
+    return sorted((s for s in danger if danger[s] >= 2), key=lambda s: -danger[s])
+
+
 def pinned(board: chess.Board, color: chess.Color) -> set[chess.Square]:
     """Pieces, not pawns, that are pinned to their own king."""
     return {
@@ -212,9 +217,7 @@ def left_hanging(board: chess.Board, move: chess.Move) -> list[str]:
     """Our pieces the opponent could win material on after the move, biggest loss first."""
     after = board.copy(stack=False)
     after.push(move)
-    danger = capturable(after, after.turn)
-    squares = sorted((s for s in danger if danger[s] >= 2), key=lambda s: -danger[s])
-    return [piece_at(after, s) for s in squares]
+    return [piece_at(after, s) for s in serious(capturable(after, after.turn))]
 
 
 def describe_move(board: chess.Board, move: chess.Move, name: str | None = None) -> str:
@@ -290,10 +293,8 @@ def position_notes(board: chess.Board) -> list[str]:
     for color in (board.turn, not board.turn):
         if color == board.turn and board.is_check():
             continue
-        danger = capturable(board, not color)
-        serious = sorted((s for s in danger if danger[s] >= 2), key=lambda s: -danger[s])
-        if serious:
-            notes.append(f"{color_name(color)} has to watch {the_pieces(board, serious[:2])}.")
+        if at_risk := serious(capturable(board, not color)):
+            notes.append(f"{color_name(color)} has to watch {the_pieces(board, at_risk[:2])}.")
 
     if board.fullmove_number > 8:
         for color in (chess.WHITE, chess.BLACK):
