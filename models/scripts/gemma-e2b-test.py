@@ -1,20 +1,26 @@
-# Quick check of base Gemma 4 E2B: a simple chat prompt, then a few factual Q&A rows from the eval set.
+# Runs base Gemma 4 E2B on factual Q&A rows from the eval set and saves its answers for scoring.
 # The first run downloads the model from Hugging Face.
 #
 #   python gemma-e2b-test.py                  # system prompt from the training rows
 #   python gemma-e2b-test.py --system none    # no system prompt
 #   python gemma-e2b-test.py --system board   # prompt that says the sheet lists every piece
+#   python gemma-e2b-test.py --num 600        # the whole eval set
+#
+# Answers go to ../data/results/gemma_e2b_<system>.jsonl (or --save), then:
+#   python score_factual_qa.py --input ../data/results/gemma_e2b_row.jsonl
 
 import argparse
 import json
 from pathlib import Path
 
+from tqdm import tqdm
 from transformers import AutoModelForMultimodalLM, AutoProcessor
 
 MODEL_ID = "google/gemma-4-E2B-it"
-MAX_NEW_TOKENS = 128
+MAX_NEW_TOKENS = 256
 NUM_EXAMPLES = 30
 EVAL_QA = Path(__file__).parents[1] / "data" / "processed" / "puzzles" / "eval_factual_qa.jsonl"
+RESULTS_DIR = Path(__file__).parents[1] / "data" / "results"
 
 # System prompts to compare. "row" keeps the one stored in each training row, None sends no system turn.
 SYSTEM_PROMPTS = {
@@ -26,7 +32,10 @@ SYSTEM_PROMPTS = {
 
 parser = argparse.ArgumentParser(description="Try base Gemma on factual Q&A rows")
 parser.add_argument("--system", choices=SYSTEM_PROMPTS, default="row", help="which system prompt to use (default row)")
+parser.add_argument("--num", type=int, default=NUM_EXAMPLES, help=f"how many eval rows to ask (default {NUM_EXAMPLES})")
+parser.add_argument("--save", help="output JSONL (default ../data/results/gemma_e2b_<system>.jsonl)")
 args = parser.parse_args()
+save_path = Path(args.save) if args.save else RESULTS_DIR / f"gemma_e2b_{args.system}.jsonl"
 
 
 processor = AutoProcessor.from_pretrained(MODEL_ID)
@@ -57,24 +66,24 @@ print("Sanity check:", ask([{"role": "user", "content": "What is the capital of 
 # Each row is {"type", "fen", "messages": [system, user, assistant]}.
 # Gemma gets the system and user turns; the assistant turn is the correct answer to compare with.
 with open(EVAL_QA, encoding="utf-8") as f:
-    rows = [json.loads(line) for _, line in zip(range(NUM_EXAMPLES), f)]
+    rows = [json.loads(line) for _, line in zip(range(args.num), f)]
 
-for i, row in enumerate(rows, 1):
-    system, user, assistant = row["messages"]
-    expected = assistant["content"]
-    question = user["content"].split("Question: ")[-1]
+save_path.parent.mkdir(parents=True, exist_ok=True)
+with open(save_path, "w") as save:
+    for row in tqdm(rows, desc="Gemma answers"):
+        system, user, _ = row["messages"]
 
-    # Swap the stored system turn for the chosen one, or drop it
-    override = SYSTEM_PROMPTS[args.system]
-    if override == "row":
-        prompt = [system, user]
-    elif override is None:
-        prompt = [user]
-    else:
-        prompt = [{"role": "system", "content": override}, user]
+        # Swap the stored system turn for the chosen one, or drop it
+        override = SYSTEM_PROMPTS[args.system]
+        if override == "row":
+            prompt = [system, user]
+        elif override is None:
+            prompt = [user]
+        else:
+            prompt = [{"role": "system", "content": override}, user]
 
-    print(f"\n=== Example {i} ({row['type']}) ===")
-    print(f"FEN:      {row['fen']}")
-    print(f"Question: {question}")
-    print(f"Expected: {expected}")
-    print(f"Gemma:    {ask(prompt)}")
+        # Each row plus Gemma's answer as "response", the format score_factual_qa.py reads
+        save.write(json.dumps({**row, "response": ask(prompt)}) + "\n")
+        save.flush()  # keep finished answers on disk even if the run is stopped
+
+print(f"Saved {len(rows)} answers to {save_path}")
