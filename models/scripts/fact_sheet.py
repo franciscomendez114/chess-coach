@@ -403,10 +403,11 @@ def render_sheet(sheet):
     if sheet["in_check"]:
         out.append(f"{sheet['side_to_move']} is in check.")
 
-    # Engine lines, each followed by what happens when it is played out
+    # Engine lines, each followed by what happens when it is played out.
+    # "Line 1:" and not "1." so the model does not mistake the line number for a move number.
     out.append(f"Engine lines (Stockfish depth {sheet['depth']}, evals from White's view):")
     for i, line in enumerate(sheet["lines"], 1):
-        out.append(f"{i}. {line['move']} ({line['eval_white']}): {line['san']}")
+        out.append(f"Line {i}: {line['move']} ({line['eval_white']}): {line['san']}")
         out += [f"   - {fact}" for fact in line["facts"]]
 
     if sheet["gap_label"] == "only_mate":
