@@ -36,7 +36,7 @@ MIN_POPULARITY = 50  # Lichess popularity runs from -100 to 100
 # Sample evenly across these puzzle rating bands, so beginner and expert puzzles are both covered
 RATING_BANDS = [0, 1000, 1400, 1800, 2200, 4000]
 
-COLUMNS = ["PuzzleId", "FEN", "Moves", "Rating", "Popularity", "NbPlays", "Themes", "GameUrl"]
+COLUMNS = ["PuzzleId", "FEN", "Moves", "Rating", "Popularity", "NbPlays", "Themes", "GameId"]
 
 
 def find_puzzle_file():
@@ -69,6 +69,13 @@ def player_position(fen, moves):
     return board.fen()
 
 
+def themes(value):
+    # The CSV stores themes as one space-separated string, the Kaggle parquet as an array
+    if isinstance(value, str):
+        return value.split()
+    return [] if value is None else list(value)
+
+
 def to_row(puzzle):
     moves = puzzle.Moves.split()
     return {
@@ -77,9 +84,9 @@ def to_row(puzzle):
         "game_id": puzzle.game_id,
         "fen": player_position(puzzle.FEN, moves),
         "rating": int(puzzle.Rating),
-        "themes": puzzle.Themes.split() if isinstance(puzzle.Themes, str) else [],
+        "themes": themes(puzzle.Themes),
         "solution_uci": moves[1:],
-        "game_url": puzzle.GameUrl,
+        "game_url": f"https://lichess.org/{puzzle.GameId}",
     }
 
 
@@ -109,7 +116,8 @@ def main():
     print(f"{len(df):,} after quality filters")
 
     # One puzzle per game: puzzles from the same game look alike, and the eval split must not share games
-    df = df.assign(game_id=df.GameUrl.str.extract(r"lichess\.org/(\w{8})", expand=False))
+    # GameId looks like "787zsVup/black#48"; the first 8 characters are the Lichess game id
+    df = df.assign(game_id=df.GameId.str.extract(r"^(\w{8})", expand=False))
     df = df.dropna(subset=["game_id"]).sample(frac=1, random_state=SEED).drop_duplicates("game_id")
     df["band"] = pd.cut(df.Rating, RATING_BANDS, right=False)
     print(f"{len(df):,} after keeping one puzzle per game")
