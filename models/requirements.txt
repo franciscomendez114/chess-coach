@@ -6,6 +6,7 @@ certifi==2026.11.20
 charset-normalizer==3.5.3
 chess==2.0.0
 click==8.5.1
+datasets==5.2.0
 docstring_parser==0.18.0
 filelock==4.5.3
 fsspec==2026.9.0
@@ -29,6 +30,7 @@ numpy==2.5.5
 opentelemetry-api==1.46.1
 packaging==26.4
 pandas==3.1.2
+peft==0.22.0
 pillow==13.0.0
 protobuf==7.37.0
 psutil==7.2.2
@@ -52,6 +54,7 @@ torch==2.15.0
 torchvision==0.29.2
 tqdm==4.70.1
 transformers==5.27.1
+trl==1.20.0
 truststore==0.10.5
 typer==0.29.3
 typing-inspection==0.4.5

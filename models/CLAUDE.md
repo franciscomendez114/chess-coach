@@ -89,23 +89,51 @@ Always inspect the real schema (print a few rows) before writing a parser. Do no
   - All teacher code targets an OpenAI-compatible API (`base_url` + `model`) so MLX, vLLM and hosted APIs are interchangeable.
 - Budget: well under $1K total. GPT-6.3 Astra for the full dataset is ruled out.
 
-## What is built (all in `models/scripts/`, run from that folder)
+## What is built (run each script from its own folder)
+
+Data and eval scripts are in `models/scripts/`, training in `models/training/`.
 
 `fact_sheet.py` (done, tested)
 - Single: `python fact_sheet.py --fen "<fen>" --depth 18`. Import: `from fact_sheet import fact_sheet`.
 - Batch: `python fact_sheet.py --input <fens.txt> --output <sheets.jsonl> --workers N`. One single-threaded Stockfish per worker; only the main process writes, in input order. A failed position becomes `{"fen", "error"}` and the run continues. Output is overwritten, no resume, so chunk big runs (~10K).
 - Row: FEN, piece lists, side to move, phase, material, top 3 lines (SAN, evals, `mate_in`, win%, per-line facts), gap with label (small / moderate / large / only_mate), null-move threat, hanging pieces, pins, themes, plus `text` (the rendered sheet the model reads).
 
-`sample_puzzles.py` (done, tested; needs `kagglehub`, not yet in `requirements.txt`)
+`sample_puzzles.py` (done, tested)
 - Downloads Kaggle puzzles into `data/raw/chess-puzzles` (skips if present).
 - Filters NbPlays >= 100, Popularity >= 50, one puzzle per game. Picks 200 eval positions first, then 100K training positions from other games, even across rating bands (<1000, 1000-1400, 1400-1800, 1800-2200, 2200+). Applies the opponent's first move.
 - Writes `data/processed/puzzles/positions.{jsonl,txt}` and `eval_positions.{jsonl,txt}`. The `.txt` files are plain FENs in the same order as the `.jsonl` rows.
 
-`factual_qa.py` (prototype; not in the repo yet)
+`factual_qa.py` (done)
+- Reads a sheets JSONL, writes chat rows `{"type", "fen", "messages": [system, user = sheet text + "\n\nQuestion: ...", assistant]}`, 3 questions per position.
 - 12 question types answered by python-chess: piece on a square, false-premise ("Is there a king on h7?" "No, a pawn"), what a piece attacks, attackers and defenders, undefended attacked pieces, legal moves of a piece, check status, captures, mate in one, material, pins, castling rights.
+- Outputs: `data/processed/puzzles/eval_factual_qa.jsonl` (600 rows) and `positions_factual_qa.jsonl` (300K rows).
 - To do: several phrasings per type, engine-based types (best move, eval, is X a blunder, threat), multi-turn follow-ups.
 
+`score_factual_qa.py` (done): scores a JSONL of factual Q&A rows plus `response`. Per type: correct (headline answer), false claims (piece or move claims that contradict the board), clean (both). `--show-wrong` prints failures.
+
+`gemma-e2b-test.py`, `gemma-e4b-test.py`: run base Gemma (or `--adapter <dir>` for a trained LoRA) on the eval Q&A with greedy decoding, save answers to `data/results/` for the scorer. `--system row|none|board` swaps the system prompt, `--num` limits rows.
+
+`training/make_subset.py` (done): balanced 20K subset `positions_factual_qa_20k.jsonl`, split evenly level by level over question type, answer kind (first word, so yes/no is balanced), phase, rating band. Small groups give all they have (openings end up 27%).
+
+`training/train.py` (done, tested): LoRA r=16 on the language model's attention and MLP layers (not vision/audio), peft + trl `SFTTrainer` with prompt/completion rows, so loss is on the answer only. 1 epoch, batch 16, lr 2e-4 cosine, max_length 1024 (longest row ~960 tokens). Eval loss every 200 steps on the eval Q&A, checkpoints every 200 (last 3 kept), resumes from the latest checkpoint automatically. Output `data/checkpoints/gemma_e2b_factual_lora/` (`final/` is the adapter).
+
 `test.py`: the user's own Stockfish MultiPV test.
+
+## Results so far (600 eval factual Q&A, clean = correct and no false claims)
+
+| system | clean | false claims |
+|---|---|---|
+| E2B base | 56% | 8% |
+| E4B base | 57% | 3% |
+| E2B + factual LoRA (20K) | 80% | 8% |
+
+- Engine lines are labelled `Line 1:` not `1.`, because models confused line numbers with move numbers.
+- The system prompt ("use only the analysis provided") is not why base models fail; calculation types fail under every prompt.
+- E4B base: same accuracy as E2B but far fewer false claims; its losses are reading/format (pins inside engine lines, "pawns" vs "points").
+- LoRA: every lookup type (answer is in the sheet) went to 100%, but eval phrasings match training templates, so generalization to new phrasings is untested.
+- LoRA on calculation types learned the format, not the chess: captures 17% with 50% false claims, legal moves 39% with 32% false claims ("Qxf7+ takes the Black king"). Confident wrong answers are worse than vague ones.
+- Eval loss flattened by step ~800 (~13K examples): more templated Q&A of the same kind will not help.
+- Takeaway: anything that needs calculation (attacks, defenders, legal moves, captures) must go into the fact sheet, or those question types are dropped.
 
 ## Training data design
 
@@ -171,14 +199,18 @@ Keep the raw teacher output and the verification result for every example.
 
 1. Fact sheets (done). Verify by reading 20 real sheets on real puzzles; time the 200 eval positions at depth 18 to estimate the 100K run.
 2. Positions: puzzles done. Next: game position sampler, annotated PGN extractor.
-3. First training data: connect `factual_qa.py` to the sheets, a few thousand examples.
-4. First fine-tune: small LoRA on factual Q&A only; check board questions are answered correctly.
+3. First training data (done): `factual_qa.py` on the sheets.
+4. First fine-tune (done): E2B LoRA on 20K factual Q&A, see Results.
 5. Teacher bake-off on the eval set (Glimmer, Ling, one strong model); pick by cost per good answer.
 6. Human-comment stream: extract, engine-check, template or rewrite.
 7. Pilot: 5K to 10K mixed examples, LoRA, evaluate, fix problems.
 8. Scale to 100K+, train E4B, full evaluation and ablation, publish.
 
-Immediate next: run `sample_puzzles.py` and `fact_sheet.py` on the eval positions on the Mac, read the sheets, then connect `factual_qa.py`.
+Immediate next:
+1. Add per-piece attacks and defenders, legal moves and captures to the fact sheet (or drop those question types), regenerate the Q&A.
+2. Several phrasings per question type so the eval tests more than template matching.
+3. 30 to 50 gold examples, then the teacher bake-off (Astra vs cheaper teachers). Quality over quantity.
+4. Then E4B (fewer base hallucinations) on mixed, high-quality data.
 
 ## Later upgrades (not v1)
 
@@ -192,10 +224,15 @@ Immediate next: run `sample_puzzles.py` and `fact_sheet.py` on the eval position
 
 - Mac (M5 Pro): data work, Stockfish, small experiments, quantized models with MLX or llama.cpp. No CUDA: no vLLM, bitsandbytes or QUEEN.
 - Rice (NVIDIA, batch jobs): teacher generation with vLLM, LoRA training, QUEEN. Set `HF_HOME` to scratch. Not for serving.
+  - SSH hosts `tianlu`, `fuwen`, `tamara` (8x A40 each) and `ziyan` (8x A6000), shared with the lab, no Slurm. Check `nvidia-smi` and use one idle GPU (`CUDA_VISIBLE_DEVICES`). tianlu was idle last time.
+  - Setup that worked: one folder `/scratch1/fm70/chess-coach` holding a copy of `models/` (train.py, requirements, data), a uv venv (Python 3.13; system Python is 3.6), `HF_HOME` and `UV_CACHE_DIR` inside it. Run in `tmux` with output teed to a log; watch with `ssh -t tianlu tmux attach -r -t <session>` (read-only, Ctrl-b d to leave).
+  - When done: rsync checkpoints and log to `models/data/checkpoints/` on the Mac, then delete the folder. Only the user's own folders stay in `/scratch1/fm70`. `/scratch1` is ~98% full.
+  - E2B LoRA, 20K rows: ~5.7 s/step on one A40, ~2 h. Use the Mac (MPS) for eval runs, not lab GPUs: 600 eval questions take ~5 min (adapter) to ~12 min (E4B base).
+- Google Colab was tried and dropped: VMs were reclaimed mid-run.
 - Downloads are explicit: check size first, `hf download <repo> --local-dir <dir>` (`--include` for single files), load with `local_files_only=True` or `HF_HUB_OFFLINE=1`. Mac gets 4-bit MLX or GGUF; full BF16 only for models to fine-tune.
 - `hf` CLI is global via `uv tool`; each `.venv` has its own `huggingface_hub`.
 - Stockfish path via `shutil.which("stockfish")`. For bulk analysis, many single-threaded engines beat one big one. Multi-threaded Stockfish is nondeterministic.
-- Scripts live in `models/scripts/` and are run from that folder. Generated data goes in `models/data/` (gitignored).
+- Scripts live in `models/scripts/` (training in `models/training/`) and are run from their folder. Generated data, results and checkpoints go in `models/data/` (gitignored).
 
 ## python-chess gotchas
 

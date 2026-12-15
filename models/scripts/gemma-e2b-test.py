@@ -1,18 +1,22 @@
-# Runs base Gemma 4 E2B on factual Q&A rows from the eval set and saves its answers for scoring.
+# Runs Gemma 4 E2B (base, or with a trained LoRA adapter) on factual Q&A rows from the eval set
+# and saves its answers for scoring.
 # The first run downloads the model from Hugging Face.
 #
 #   python gemma-e2b-test.py                  # system prompt from the training rows
 #   python gemma-e2b-test.py --system none    # no system prompt
 #   python gemma-e2b-test.py --system board   # prompt that says the sheet lists every piece
 #   python gemma-e2b-test.py --num 600        # the whole eval set
+#   python gemma-e2b-test.py --num 600 --adapter ../data/checkpoints/gemma_e2b_factual_lora/final
 #
-# Answers go to ../data/results/gemma_e2b_<system>.jsonl (or --save), then:
+# Answers go to ../data/results/gemma_e2b_<system>.jsonl (gemma_e2b_<system>_lora.jsonl with
+# --adapter), or to --save, then:
 #   python score_factual_qa.py --input ../data/results/gemma_e2b_row.jsonl
 
 import argparse
 import json
 from pathlib import Path
 
+from peft import PeftModel
 from tqdm import tqdm
 from transformers import AutoModelForMultimodalLM, AutoProcessor
 
@@ -30,16 +34,22 @@ SYSTEM_PROMPTS = {
               "Answer from it."),
 }
 
-parser = argparse.ArgumentParser(description="Try base Gemma on factual Q&A rows")
+parser = argparse.ArgumentParser(description="Try Gemma on factual Q&A rows")
 parser.add_argument("--system", choices=SYSTEM_PROMPTS, default="row", help="which system prompt to use (default row)")
 parser.add_argument("--num", type=int, default=NUM_EXAMPLES, help=f"how many eval rows to ask (default {NUM_EXAMPLES})")
-parser.add_argument("--save", help="output JSONL (default ../data/results/gemma_e2b_<system>.jsonl)")
+parser.add_argument("--adapter", help="folder of a trained LoRA adapter (default: base model, no adapter)")
+parser.add_argument("--save", help="output JSONL (default ../data/results/gemma_e2b_<system>[_lora].jsonl)")
 args = parser.parse_args()
-save_path = Path(args.save) if args.save else RESULTS_DIR / f"gemma_e2b_{args.system}.jsonl"
+suffix = "_lora" if args.adapter else ""
+save_path = Path(args.save) if args.save else RESULTS_DIR / f"gemma_e2b_{args.system}{suffix}.jsonl"
 
 
 processor = AutoProcessor.from_pretrained(MODEL_ID)
 model = AutoModelForMultimodalLM.from_pretrained(MODEL_ID, device_map="auto")
+
+# The adapter only holds the small LoRA weights; it sits on top of the same base model
+if args.adapter:
+    model = PeftModel.from_pretrained(model, args.adapter)
 
 
 def ask(messages):
@@ -61,6 +71,7 @@ def ask(messages):
 
 
 print(f"System prompt: {args.system}")
+print(f"Adapter: {args.adapter or 'none (base model)'}")
 print("Sanity check:", ask([{"role": "user", "content": "What is the capital of France?"}]))
 
 # Each row is {"type", "fen", "messages": [system, user, assistant]}.
