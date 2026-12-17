@@ -4,6 +4,7 @@ import { findMoments } from "./engine/review";
 import { formatScore, parseInfo, winPercent } from "./engine/score";
 import { parsePgn, toPgn } from "./game/pgn";
 import { matchMove, resolveMentions } from "./game/resolve";
+import { timeClassesIn, withTimeClass } from "./library/timeControl";
 import {
   addMove, addPath, describeLine, gameAncestor, gameLine, node, pathTo,
   positionName, removeVariation, START_FEN,
@@ -139,5 +140,26 @@ describe("evaluation", () => {
     const review = Object.fromEntries(moves.map((n, i) => [n.id, evaluation([52, 53, 54, 40][i]!)]));
     const found = findMoments(moves, review);
     expect(found.map((m) => [m.node.san, m.severity])).toEqual([["Ke2", "mistake"]]);
+  });
+});
+
+describe("time control filter", () => {
+  const games = ["rapid", "bullet", "blitz", "rapid", "daily", ""].map((time_class, id) => ({
+    id,
+    time_class,
+  }));
+
+  it("offers the time classes present, fastest first", () => {
+    expect(timeClassesIn(games)).toEqual(["bullet", "blitz", "rapid", "daily"]);
+    expect(timeClassesIn([{ time_class: "blitz" }])).toEqual(["blitz"]);
+  });
+
+  it("keeps the chosen class on offer even when no game has it", () => {
+    expect(timeClassesIn([{ time_class: "blitz" }], "rapid")).toEqual(["blitz", "rapid"]);
+  });
+
+  it("shows only games of the chosen class, or all of them", () => {
+    expect(withTimeClass(games, "rapid").map((g) => g.id)).toEqual([0, 3]);
+    expect(withTimeClass(games, null)).toBe(games);
   });
 });

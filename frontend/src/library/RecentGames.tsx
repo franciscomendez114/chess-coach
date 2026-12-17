@@ -5,6 +5,10 @@ import {
   useAccount,
 } from "./account";
 import { monthName } from "./chesscom";
+import { TimeFilterBar } from "./TimeFilter";
+import { timeClassName, withTimeClass, type TimeFilter } from "./timeControl";
+
+const TIME = "chess-coach:time-class";
 
 const shortDate = (seconds: number) => {
   const date = new Date(seconds * 1000);
@@ -22,6 +26,7 @@ export function RecentGames({ search, onOpen }: { search: string; onOpen: () => 
   const saved = useApp((s) => s.saved);
   const current = useApp((s) => s.session.source);
   const [failed, setFailed] = useState<string | null>(null);
+  const [timeClass, setTimeClass] = useState<TimeFilter>(() => localStorage.getItem(TIME));
   const { username, games, status, error } = account;
 
   useEffect(() => {
@@ -31,7 +36,12 @@ export function RecentGames({ search, onOpen }: { search: string; onOpen: () => 
   if (!username) return <Connect />;
 
   const opened = new Set(saved.map((s) => s.source));
-  const found = games.filter((g) =>
+  const pickTime = (next: TimeFilter) => {
+    setTimeClass(next);
+    if (next) localStorage.setItem(TIME, next);
+    else localStorage.removeItem(TIME);
+  };
+  const found = withTimeClass(games, timeClass).filter((g) =>
     `${perspective(g, username).opponent.username} ${g.time_class}`.toLowerCase().includes(search),
   );
   const earlier = earlierMonth(account);
@@ -47,6 +57,7 @@ export function RecentGames({ search, onOpen }: { search: string; onOpen: () => 
           Change
         </button>
       </div>
+      <TimeFilterBar games={games} value={timeClass} onChange={pickTime} />
       {(error ?? failed) && (
         <p className="error" role="alert">
           {error ?? failed}
@@ -58,7 +69,9 @@ export function RecentGames({ search, onOpen }: { search: string; onOpen: () => 
             ? "Loading your games…"
             : search
               ? "Nothing matches that search."
-              : "No standard games found yet."}
+              : timeClass && games.length > 0
+                ? `No ${timeClassName(timeClass).toLowerCase()} games${earlier ? " in the months loaded so far" : ""}.`
+                : "No standard games found yet."}
         </p>
       )}
       <ul>

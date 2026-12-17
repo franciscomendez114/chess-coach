@@ -2,6 +2,8 @@ import { useState, type FormEvent } from "react";
 import { openBoard, openPgn } from "../store";
 import { openChessComGame, perspective } from "./account";
 import { fetchMonth, monthName, type ChessComGame, type ChessComMonth } from "./chesscom";
+import { TimeFilterBar } from "./TimeFilter";
+import { timeClassName, withTimeClass, type TimeFilter } from "./timeControl";
 
 const longDate = (time: number) =>
   new Date(time).toLocaleDateString(undefined, { dateStyle: "medium" });
@@ -11,6 +13,8 @@ export function ChessComPane({ onOpen }: { onOpen: () => void }) {
   const [data, setData] = useState<ChessComMonth | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [timeClass, setTimeClass] = useState<TimeFilter>(null);
+  const shown = data ? withTimeClass(data.games, timeClass) : [];
 
   const load = async (name: string, month?: string) => {
     setLoading(true);
@@ -76,9 +80,13 @@ export function ChessComPane({ onOpen }: { onOpen: () => void }) {
           </select>
         </label>
       )}
+      {data && <TimeFilterBar games={data.games} value={timeClass} onChange={setTimeClass} />}
       {data && data.games.length === 0 && <p className="dim">No standard games here.</p>}
+      {data && data.games.length > 0 && shown.length === 0 && timeClass && (
+        <p className="dim">No {timeClassName(timeClass).toLowerCase()} games this month.</p>
+      )}
       <ul className="game-list">
-        {data?.games.map((g) => {
+        {data && shown.map((g) => {
           const { color, opponent, result } = perspective(g, data.username);
           return (
             <li key={g.id}>
