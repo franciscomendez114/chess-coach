@@ -40,7 +40,8 @@ LORA = LoraConfig(
     task_type="CAUSAL_LM",
 )
 
-# 20K rows / (4 x 4) = 1250 steps per epoch. Longest row is ~960 tokens, so 1024 never cuts.
+# 20K rows / (4 x 4) = 1250 steps per epoch. Factual rows are under ~960 tokens; conversation rows
+# (game + up to 3 positions) reach ~3,500, so 4096 never cuts either.
 TRAINING = SFTConfig(
     output_dir=OUTPUT_DIR,
     num_train_epochs=1,
@@ -49,7 +50,7 @@ TRAINING = SFTConfig(
     learning_rate=2e-4,
     lr_scheduler_type="cosine",
     warmup_steps=50,
-    max_length=1024,
+    max_length=4096,
     bf16=True,
     activation_checkpointing=True,  # recompute activations to save GPU memory
     logging_steps=10,
@@ -63,13 +64,17 @@ TRAINING = SFTConfig(
 
 
 def load_rows(path):
-    # Split each chat into prompt (system + user) and completion (the answer),
-    # so the trainer computes the loss on the answer only
+    # Conversation rows from check_answers.py are already split into prompt and completion, with the tools.
+    # Factual Q&A rows are split here: prompt (system + user) and completion (the answer).
+    # Either way the trainer computes the loss on the completion only.
     rows = []
     with open(path) as f:
         for line in f:
-            messages = json.loads(line)["messages"]
-            rows.append({"prompt": messages[:-1], "completion": messages[-1:]})
+            row = json.loads(line)
+            if "prompt" in row:
+                rows.append({"prompt": row["prompt"], "completion": row["completion"], "tools": row["tools"]})
+            else:
+                rows.append({"prompt": row["messages"][:-1], "completion": row["messages"][-1:], "tools": None})
     return Dataset.from_list(rows)
 
 

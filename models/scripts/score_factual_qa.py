@@ -115,7 +115,7 @@ def false_claims(board, sheet_text, response):
     # Moves from the engine lines are fine even if they are not legal right now, and so is
     # piece-list notation copied from the sheet ("Kh8, Qg5" in "Black: Kh8, Qg5, ...")
     quoted = "\n".join(line for line in sheet_text.splitlines()
-                       if line.startswith(("Line ", "Threat", "White: ", "Black: ")))
+                       if line.startswith(("Line ", "Threat", "White: ", "Black: ", "Captures now", "Tempting")))
     allowed = moves(quoted)
     for san in sorted(moves(response) - allowed):
         try:

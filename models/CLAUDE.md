@@ -52,9 +52,10 @@ Lichess puzzle database (main source for v1)
 - Gotcha: the FEN is before the opponent's move. Apply the first move in `Moves` to get the position the player faces; the rest is the solution.
 - Limitation: every puzzle has a winning tactic. Trained on puzzles alone, the coach assumes there is always a tactic. Quiet game positions must be added before the full run.
 
-Lichess standard games (quiet positions, to add)
-- https://database.lichess.org/ (CC0 PGN) or HF `Lichess/standard-chess-games` (Parquet).
-- 1 or 2 random positions per game, skip the first ~8 moves, record both ratings and the time control.
+Lichess standard games (done: `sample_games.py`)
+- https://database.lichess.org/ (CC0 PGN, monthly `.pgn.zst`). Streamed, never stored: 50K games from 2026-11 took ~1.1M games read, ~5 min.
+- Only games Lichess analysed (`[%eval]` on every move, a few percent of all games), so game sheets need no full-game Stockfish run. Lichess also writes `?`, `?!`, `??` NAGs into those games; `clean_pgn()` strips them before the model sees the moves.
+- `Termination` values seen: Normal (mate, resignation, or agreed draw), Time forfeit, Abandoned, Rules infraction.
 
 Annotated PGNs with human comments (to add)
 - HF `Waterhorse/chess_data` (Apache 2.0), folders `chessgpt_data/annotated_pgn` and `chessclip_data/annotated_pgn`. Code: https://github.com/waterhorse1/ChessGPT
@@ -87,7 +88,7 @@ Always inspect the real schema (print a few rows) before writing a parser. Do no
   - Ling 3.2 Flash (MIT), very cheap API.
   - Kimi K3.1 Pro or GPT-6.3 Astra: strongest, expensive; small subset or quality reference only.
   - All teacher code targets an OpenAI-compatible API (`base_url` + `model`) so MLX, vLLM and hosted APIs are interchangeable.
-- Budget: well under $1K total. GPT-6.3 Astra for the full dataset is ruled out.
+- Budget: well under $1K total. GPT-6.3 Astra by API for the full dataset is ruled out, but `teacher.py` runs it through the user's Codex CLI subscription (no per-token cost, subject to plan limits and terms).
 
 ## What is built (run each script from its own folder)
 
@@ -103,13 +104,41 @@ Data and eval scripts are in `models/scripts/`, training in `models/training/`.
 - Filters NbPlays >= 100, Popularity >= 50, one puzzle per game. Picks 200 eval positions first, then 100K training positions from other games, even across rating bands (<1000, 1000-1400, 1400-1800, 1800-2200, 2200+). Applies the opponent's first move.
 - Writes `data/processed/puzzles/positions.{jsonl,txt}` and `eval_positions.{jsonl,txt}`. The `.txt` files are plain FENs in the same order as the `.jsonl` rows.
 
+Sheet v2 (added after the first LoRA run). All sheets are now v2: puzzles (`positions_sheets.jsonl`, `eval_sheets.jsonl`; v1 kept as `*_v1.jsonl`) and game positions. The puzzle factual Q&A files are still v1 (built from v1 sheets) until `factual_qa.py` is rerun:
+- `concepts.py`: pawn structure (passed, isolated, backward, doubled), open and half-open files, rooks and queens on them, outposts, bishop pair, king safety (shield, enemy pieces aiming at the king zone, files next to the king without its own pawn, king still in the center; skipped in endgames), pawn space, mobility.
+- In `fact_sheet.py`: every capture and check searched with `root_moves` at depth 12 ("Captures now: Nxe5 wins 3 points (...)"), "Tempting but bad" (the biggest-looking capture or check that is 15+ win% worse than line 1, with its refutation), and a "Quiet position" line (`is_quiet`) when the line 1 vs line 2 gap is small or moderate and there is no winning capture, hanging piece, threat, mate or check. The gap condition matters: without it 17% of puzzles were called quiet, because their winning move is a quiet move that sets up a tactic. Result: 0.05% of puzzles and 38% of game positions are quiet.
+- Cost: 399 positions in 75 s at depth 18 with the default 16 workers (~0.19 s wall time each), so 100K positions is ~5 h on the Mac.
+
+`sample_games.py` (done): streams the Lichess dump, keeps analysed games with Termination Normal or Time forfeit, speed blitz or slower (base + 40 * increment >= 180), both players 1000 to 2400, 20+ moves. Four bands by average rating (1000-1300, 1300-1600, 1600-1900, 1900-2400) filled equally. 200 eval games first. 2 positions per game from ply 10 on, each from the phase picked least so far (endgames come out ~28%). Writes `data/processed/games/{games,positions}.jsonl`, `positions.txt` and the `eval_` versions. Position rows carry `ply` and `move_played`.
+
+`game_sheet.py` (done): PGN in, game facts out, from the PGN's own `[%eval]` and `[%clk]`. Players' ratings (never usernames), speed, opening, how it ended, eval at the end of each phase, per side inaccuracy/mistake/blunder counts by win% drop (Lichess thresholds 10/20/30), the 3 costliest mistakes with a depth-14 better move, turning point (the move after which the winner stayed at +1.5 or more), time trouble (under 30 s). 200 games in 7 s.
+
+`game_qa.py` (done): one position per game. Context = game sheet + "You played X" + clean moves + "In the game N. Move was played here (eval a -> b, a mistake)" + position sheet. "I" is always the side to move, so position questions from `factual_qa.py` stay consistent. 10 types: result, opening, biggest mistake, opponent's mistake, mistake counts, turning point, time trouble, eval at end of a phase, the move played here, and one position question. Writes `game_contexts.jsonl` (inputs for teacher answers) and `game_factual_qa.jsonl`. Rows are ~1,500 tokens median, 2,161 max, so training needs `max_length` ~2560.
+
+Pipeline for games (from `models/scripts/`, `D=../data/processed/games`):
+```
+python sample_games.py
+python fact_sheet.py --input $D/positions.txt --output $D/positions_sheets.jsonl
+python game_sheet.py --input $D/games.jsonl --output $D/game_sheets.jsonl
+python game_qa.py          # --eval for the eval_ files
+```
+
 `factual_qa.py` (done)
 - Reads a sheets JSONL, writes chat rows `{"type", "fen", "messages": [system, user = sheet text + "\n\nQuestion: ...", assistant]}`, 3 questions per position.
-- 12 question types answered by python-chess: piece on a square, false-premise ("Is there a king on h7?" "No, a pawn"), what a piece attacks, attackers and defenders, undefended attacked pieces, legal moves of a piece, check status, captures, mate in one, material, pins, castling rights.
+- 11 question types answered by python-chess: piece on a square, false-premise ("Is there a king on h7?" "No, a pawn"), what a piece attacks, attackers and defenders, undefended attacked pieces, check status, captures (from the sheet's "Captures now", with what each does to material), mate in one, material, pins, castling rights. Legal moves was dropped (not in the sheet, the LoRA got it wrong).
 - Outputs: `data/processed/puzzles/eval_factual_qa.jsonl` (600 rows) and `positions_factual_qa.jsonl` (300K rows).
 - To do: several phrasings per type, engine-based types (best move, eval, is X a blunder, threat), multi-turn follow-ups.
 
 `score_factual_qa.py` (done): scores a JSONL of factual Q&A rows plus `response`. Per type: correct (headline answer), false claims (piece or move claims that contradict the board), clean (both). `--show-wrong` prints failures.
+
+Conversations (teacher data; two bake-offs of 50 done):
+- `conversations.py --num N --output <file> [--eval]`: 1 to 3 turn chats (40/40/20), half game mode (game context from `game_qa.py`), half position only (puzzle or game position sheet). Recipes are fixed turn sequences that read in order, e.g. top lines -> why line 1 -> plan. Code writes factual turns (top lines, best move, board questions, game facts); teacher turns (why best, compare lines, plan, tempting, concept, threat, why not my move, what went wrong, my mistake, turning point, focus, tip, off topic at 3%) are left as `None` and listed in `teacher_turns` (message index + type). `effort`: high if any explanation turn, low for off topic only. 300 conversations take ~4 min (Stockfish for tool calls and extra sheets).
+- Tool `check_move` (`TOOLS` in `conversations.py`, `check_move()` in `fact_sheet.py`): "what if I play X?" for a move not in the current sheet or an earlier check becomes a tool call (Gemma 4's native `tool_calls` + `role: tool`), the check result (eval against line 1, win% drop and label, engine line with `line_facts`), then the teacher's explanation. 20% of X are illegal (an opponent's move), answered by code. `what_if_known` asks about a move the sheet covers, answered without the tool. Test: `python fact_sheet.py --fen ... --move Rg1`.
+- Position switches (30% of game chats): "switch" in a recipe moves to the next position of the same game where I am to move (the 2 sampled ones, plus the position before my biggest mistake, its sheet built on the fly). The new block goes in front of the next question; nothing is replaced. `view(messages)` is what the model sees: newest block CURRENT, the one before EARLIER in full, older ones one line ("EARLIER POSITION (Black to move): 6... Bc5 was played here; the engine's top move was Nc6 (+0.30)"). The app must apply the same `view()`.
+- `teacher.py --input --output [--num]`: fills teacher turns with GPT-6.3 Astra via one-off `codex exec --ephemeral --ignore-user-config` in an empty temp folder (no sessions saved; checked). Each prompt is the `view()` of the conversation so far, with ENGINE CHECK blocks. 4 conversations at a time, resumable, stops after 3 failures in a row. ~5 to 10 s per call, plus ~12K tokens of Codex's own agent prompt per call (mostly cached).
+- `check_answers.py --input --output [--show-failures]`: per teacher turn, against its `view()`: every piece move/capture and eval must be written there, piece-on-square claims must match the current board or be written there (skipped for game-wide and multi-position questions), no markdown. Writes passing conversations, `<output>_failed.jsonl`, and `<output>_rows.jsonl`: one training row per assistant turn (tool calls included) with `prompt` = `view()` before it, `completion`, `tools`. `train.py` reads these rows as they are. Pawn pushes and material claims ("you win a pawn") are not checked yet.
+- Bake-offs: `bakeoff*.jsonl` (first format, before tools) and `bakeoff2*.jsonl` (25 switch + 25 what-if chats, 92 teacher turns, ~3.5 min). Both passed every check; by hand the answers are grounded, explain the engine check against line 1, and refer back to earlier positions and advice. Occasional unsupported extras ("isolated passed pawn on d6", material counts).
+- Gemma template check: a tool-call completion renders as `<|tool_call>...<tool_call|><|tool_response>`, so the backend stops on `<|tool_response>`, runs `check_move`, appends the result and continues the same model turn. Every per-turn prompt is a clean prefix of its full row. Conversation rows: median ~1,560 tokens, max ~3,500, so `max_length` is 4096.
 
 `gemma-e2b-test.py`, `gemma-e4b-test.py`: run base Gemma (or `--adapter <dir>` for a trained LoRA) on the eval Q&A with greedy decoding, save answers to `data/results/` for the scorer. `--system row|none|board` swaps the system prompt, `--num` limits rows.
 
@@ -146,16 +175,7 @@ Example mix:
 
 Questions are chosen by code, not the LLM. Code picks the type and the target move (for "why is X bad?", moves real players at that rating play) and analyses it with `searchmoves=[X]` so the refutation is in the facts. A cheap model may rephrase the question. Each question carries a level: beginner, intermediate, advanced.
 
-Multi-turn: when a later turn mentions a new move, code runs Stockfish on it and inserts a fact block before that turn, same as the app will:
-
-```
-[FEN + fact sheet]
-User: Why is Nf3 the best move?
-Coach: ...
-[FACTS: analysis of Rh1, refutation ...]
-User: What if I play Rh1 first?
-Coach: ...
-```
+Multi-turn: when a later turn asks about a move the sheet does not cover, the model calls the `check_move` tool and the app answers with the engine's check, the same as in training. In a game chat a new position is added as a new block, never replacing the old ones, and `view()` shrinks old blocks (see Conversations).
 
 Row format (chat JSONL):
 
@@ -198,7 +218,7 @@ Keep the raw teacher output and the verification result for every example.
 ## Phases
 
 1. Fact sheets (done). Verify by reading 20 real sheets on real puzzles; time the 200 eval positions at depth 18 to estimate the 100K run.
-2. Positions: puzzles done. Next: game position sampler, annotated PGN extractor.
+2. Positions: puzzles and Lichess game positions done. Next: annotated PGN extractor.
 3. First training data (done): `factual_qa.py` on the sheets.
 4. First fine-tune (done): E2B LoRA on 20K factual Q&A, see Results.
 5. Teacher bake-off on the eval set (Glimmer, Ling, one strong model); pick by cost per good answer.
@@ -207,10 +227,13 @@ Keep the raw teacher output and the verification result for every example.
 8. Scale to 100K+, train E4B, full evaluation and ablation, publish.
 
 Immediate next:
-1. Add per-piece attacks and defenders, legal moves and captures to the fact sheet (or drop those question types), regenerate the Q&A.
+1. Sheets v2 done for all puzzles and game positions (~5.5 h each on the Mac), and `game_factual_qa.jsonl` (150K rows, 50K games) is built. Next: rerun `factual_qa.py` on the v2 puzzle sheets. Attackers/defenders and piece attacks are still not in the sheet.
 2. Several phrasings per question type so the eval tests more than template matching.
-3. 30 to 50 gold examples, then the teacher bake-off (Astra vs cheaper teachers). Quality over quantity.
-4. Then E4B (fewer base hallucinations) on mixed, high-quality data.
+3. Conversations pipeline built with the `check_move` tool and position switches; two 50-conversation Astra bake-offs ran (see Conversations). Next: the user grades them, tune the teacher prompt, then ~5K conversations, train, compare with the factual-only adapter. Agree the tool loop and `view()` with the backend first.
+4. Player profiles (many game sheets of one player) for the "talk to coach" mode.
+5. Then E4B (fewer base hallucinations) on mixed, high-quality data.
+
+App modes (to agree with the backend): the game sidebar sends game sheet + moves + current position sheet + question, keeps one chat per game (new position blocks appended, `view()` applied), and runs the `check_move` tool loop (stop on `<|tool_response>`, at most 2 calls per question, Stockfish where the model runs); a separate "talk to coach" chat sends a player profile + question.
 
 ## Later upgrades (not v1)
 

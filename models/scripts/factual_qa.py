@@ -13,7 +13,7 @@ import random
 
 import chess
 
-from fact_sheet import color_name, describe
+from fact_sheet import color_name, describe, material_text
 
 SYSTEM_PROMPT = "You are a chess coach. Use only the analysis provided."
 QUESTIONS_PER_POSITION = 3  # different question types per position
@@ -124,17 +124,6 @@ def hanging(board, sheet, rng):
     return question, listed if items else "N" + none[1:]
 
 
-def legal_moves(board, sheet, rng):
-    square = rng.choice([sq for sq in board.piece_map() if board.color_at(sq) == board.turn])
-    me = describe(board, square)
-    moves = [board.san(m) for m in board.legal_moves if m.from_square == square]
-
-    question = rng.choice([f"Where can the {me} move?", f"What legal moves does the {me} have?"])
-    if not moves:
-        return question, f"The {me} has no legal moves."
-    return question, f"The {me} can play {join_and(moves)}."
-
-
 def check(board, sheet, rng):
     color = rng.choice(chess.COLORS)
     if color == board.turn and rng.random() < 0.5:
@@ -153,16 +142,17 @@ def check(board, sheet, rng):
 
 
 def captures(board, sheet, rng):
+    # Uses the sheet's "Captures now" list, so the answer can also say what each capture does to material
     items = []
-    for move in board.legal_moves:
-        if not board.is_capture(move):
-            continue
+    for item in (m for m in sheet["forcing"] if m["capture"]):
+        move = board.parse_san(item["move"])
         if board.is_en_passant(move):
             # The captured pawn is beside the capturing pawn, not on the destination square
             taken = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
-            items.append(f"{board.san(move)} takes the {describe(board, taken)} en passant")
+            target = f"the {describe(board, taken)} en passant"
         else:
-            items.append(f"{board.san(move)} takes the {describe(board, move.to_square)}")
+            target = f"the {describe(board, move.to_square)}"
+        items.append(f"{item['move']} takes {target} and {material_text(item['material'])}")
 
     side = color_name(board.turn)
     question = rng.choice(["What captures can I make?", f"What captures does {side} have?", "Can I capture anything?"])
@@ -231,7 +221,6 @@ QUESTION_TYPES = {
     "piece_attacks": piece_attacks,
     "attackers_defenders": attackers_defenders,
     "hanging": hanging,
-    "legal_moves": legal_moves,
     "check": check,
     "captures": captures,
     "mate_in_one": mate_in_one,

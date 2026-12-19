@@ -1,6 +1,7 @@
 # Fact sheet: FEN in, plain-text list of chess facts out.
 # Every fact comes from Stockfish or python-chess, never from a language model.
 # The coach model reads this sheet and explains it; it never has to calculate chess itself.
+# Positional concepts (pawn structure, files, king safety, ...) come from concepts.py.
 #
 # One position:
 #   python fact_sheet.py --fen "r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3"
@@ -25,6 +26,8 @@ from multiprocessing import Pool
 import chess
 import chess.engine
 
+from concepts import concepts, render_concepts
+
 STOCKFISH_PATH = shutil.which("stockfish")
 
 # One position at a time: one engine gets most of the CPU.
@@ -44,6 +47,14 @@ THREAT_DEPTH = 14
 THREAT_MIN_PLIES = 4      # play at least this many half-moves of the threat line
 THREAT_MAX_PLIES = 8      # then keep going while captures continue, up to this many
 THREAT_MIN_MATERIAL = 1   # points the opponent must win for it to count as a threat
+
+# Every capture and check is searched too, to say which ones win or lose material
+FORCING_DEPTH = 12
+MAX_FORCING_MOVES = 16
+BAD_DROP = 15  # win% points worse than line 1 for a capture or check to count as a mistake
+
+# Lichess move labels, by how much the mover's win% dropped
+INACCURACY, MISTAKE, BLUNDER = 10, 20, 30
 
 # Gap between line 1 and line 2, in win-percentage points for the side to move.
 # Below GAP_SMALL the moves are roughly equal; GAP_LARGE and above means line 1 is much better.
@@ -95,6 +106,16 @@ def game_phase(board):
     if non_pawn <= 26:
         return "endgame"
     return "middlegame"
+
+
+def move_kind(drop):
+    if drop >= BLUNDER:
+        return "blunder"
+    if drop >= MISTAKE:
+        return "mistake"
+    if drop >= INACCURACY:
+        return "inaccuracy"
+    return None
 
 
 def win_percent(centipawns):
@@ -252,6 +273,62 @@ def line_facts(root, pv, plies):
     return facts
 
 
+def play_out(board, pv, min_plies, max_plies):
+    # Play at least min_plies half-moves, then keep going while captures continue,
+    # so material is counted after the exchange and not in the middle of it
+    after = board.copy(stack=False)
+    line = []
+    for move in pv[:max_plies]:
+        if len(line) >= min_plies and not after.is_capture(move):
+            break
+        after.push(move)
+        line.append(move)
+    return after, line
+
+
+def points(n):
+    return f"{n} point{'s' if n != 1 else ''}"
+
+
+def material_text(n):
+    if n > 0:
+        return f"wins {points(n)}"
+    if n < 0:
+        return f"loses {points(-n)}"
+    return "keeps material level"
+
+
+def forcing_moves(engine, board, depth, best_win):
+    # Each capture and check with its engine line and what it does to material.
+    # Biggest captures first, in case there are more than MAX_FORCING_MOVES.
+    side = board.turn
+    def victim_value(move):
+        return PIECE_VALUES[board.piece_type_at(move.to_square) or chess.PAWN] if board.is_capture(move) else -1
+    moves = [m for m in board.legal_moves if board.is_capture(m) or board.gives_check(m)]
+    moves = sorted(moves, key=victim_value, reverse=True)[:MAX_FORCING_MOVES]
+    if not moves:
+        return []
+
+    results = []
+    for info in engine.analyse(board, chess.engine.Limit(depth=depth), multipv=len(moves), root_moves=moves):
+        pv = info.get("pv", [])
+        if not pv:
+            continue
+        after, line = play_out(board, pv, 1, 8)  # the capture plus any recaptures
+        score = info["score"].pov(side)
+        results.append({
+            "move": board.san(pv[0]),
+            "capture": board.is_capture(pv[0]),
+            "check": board.gives_check(pv[0]),
+            "victim_value": victim_value(pv[0]),
+            "line": board.variation_san(line),
+            "material": material_edge(after, side) - material_edge(board, side),
+            "eval_white": format_score(info["score"].white()),
+            "drop": round(best_win - win_percent(score.score(mate_score=MATE_CP)), 1),
+        })
+    return results
+
+
 def find_threat(engine, board, depth):
     # What would the opponent do if the side to move could skip its turn (a "null move")?
     # Comparing evals is misleading (skipping a turn also throws away our own chances),
@@ -269,16 +346,8 @@ def find_threat(engine, board, depth):
     if not info.get("pv"):
         return None
 
-    # Play the threat line: at least THREAT_MIN_PLIES half-moves, then on while captures continue
     opponent = passed.turn
-    after = passed.copy()
-    line = []
-    for move in info["pv"][:THREAT_MAX_PLIES]:
-        if len(line) >= THREAT_MIN_PLIES and not after.is_capture(move):
-            break
-        after.push(move)
-        line.append(move)
-
+    after, line = play_out(passed, info["pv"], THREAT_MIN_PLIES, THREAT_MAX_PLIES)
     gained = material_edge(after, opponent) - material_edge(passed, opponent)
     score = info["score"].pov(opponent)
 
@@ -325,6 +394,10 @@ def build_sheet(engine, fen, depth=DEFAULT_DEPTH, lines=DEFAULT_LINES, plies=DEF
         "threat": None,
         "hanging": {color_name(c): hanging_pieces(board, c) for c in chess.COLORS},
         "pins": [p for c in chess.COLORS for p in pinned_pieces(board, c)],
+        "forcing": [],
+        "tempting": None,
+        "quiet": False,
+        "concepts": concepts(board),
         "themes": themes or [],  # optional tags, for example from the Lichess puzzle database
     }
 
@@ -369,7 +442,61 @@ def build_sheet(engine, fen, depth=DEFAULT_DEPTH, lines=DEFAULT_LINES, plies=DEF
             sheet["gap_label"] = "large"
 
     sheet["threat"] = find_threat(engine, board, depth)
+
+    # Captures and checks. "Tempting but bad": the juiciest-looking one that the engine says is a clear mistake.
+    if sheet["lines"]:
+        sheet["forcing"] = forcing_moves(engine, board, min(depth, FORCING_DEPTH), sheet["lines"][0]["win_percent"])
+        top_moves = {line["move"] for line in sheet["lines"]}
+        bad = [m for m in sheet["forcing"] if m["drop"] >= BAD_DROP and m["move"] not in top_moves]
+        if bad:
+            sheet["tempting"] = max(bad, key=lambda m: (m["victim_value"], m["drop"]))
+
+    sheet["quiet"] = is_quiet(sheet)
     return sheet
+
+
+def is_quiet(sheet):
+    # Nothing tactical for the coach to point at, so it should talk about plans instead of inventing tricks.
+    # A large gap means one move is much better than the rest (often a quiet move that sets up a tactic),
+    # so that is never quiet, even without captures or threats.
+    winning_captures = [m for m in sheet["forcing"] if m["capture"] and m["material"] > 0 and m["drop"] < BAD_DROP]
+    threat = sheet["threat"]
+    return (sheet["gap_label"] in ("small", "moderate") and not sheet["in_check"] and not winning_captures
+            and not any(sheet["hanging"].values()) and not (threat and threat["result"])
+            and not any(line["mate_in"] for line in sheet["lines"]))
+
+
+def check_move(engine, sheet, move_text, depth=DEFAULT_DEPTH, plies=DEFAULT_PLIES):
+    # The check_move tool: what one move does, compared with the sheet's line 1.
+    # The coach asks for it when the player names a move the sheet does not cover.
+    board = chess.Board(sheet["fen"])
+    try:
+        move = board.parse_san(move_text)
+    except chess.AmbiguousMoveError:
+        options = [board.san(m) for m in board.legal_moves if board.san(m)[0] == move_text[0]
+                   and chess.square_name(m.to_square) in move_text]
+        return f"Move check: {move_text} is ambiguous here, it could be {' or '.join(options)}."
+    except ValueError:
+        return f"Move check: {move_text} is not a legal move in this position."
+
+    info = engine.analyse(board, chess.engine.Limit(depth=depth), root_moves=[move])
+    pv = info.get("pv") or [move]
+    best = sheet["lines"][0]
+    score = info["score"].pov(board.turn)
+    drop = max(0.0, round(best["win_percent"] - win_percent(score.score(mate_score=MATE_CP)), 1))
+
+    if drop < GAP_SMALL:
+        verdict = "about as good as line 1"
+    elif drop < INACCURACY:
+        verdict = "a little worse than line 1"
+    else:
+        kind = move_kind(drop)
+        verdict = f"worse than line 1, {'an' if kind == 'inaccuracy' else 'a'} {kind}"
+    out = [f"Move check: {move_label(board, board.san(move))} ({format_score(info['score'].white())}, against "
+           f"{best['eval_white']} for line 1, {best['move']}): {drop} win% points worse, {verdict}",
+           f"Engine line: {board.variation_san(pv[:plies])}"]
+    out += [f"   - {fact}" for fact in line_facts(board, pv, plies)]
+    return "\n".join(out)
 
 
 GAP_TEXT = {
@@ -431,6 +558,22 @@ def render_sheet(sheet):
             out.append(f"Hanging {color} pieces now: " + "; ".join(pieces))
     if sheet["pins"]:
         out.append("Pins now: " + "; ".join(sheet["pins"]))
+    captures = [m for m in sheet["forcing"] if m["capture"]]
+    if captures:
+        out.append("Captures now: " + "; ".join(f"{m['move']} {material_text(m['material'])} ({m['line']})" for m in captures))
+    elif sheet["lines"]:
+        out.append("Captures now: none")
+
+    tempting = sheet["tempting"]
+    if tempting:
+        out.append(f"Tempting but bad: {tempting['move']} ({tempting['eval_white']}, against {sheet['lines'][0]['eval_white']} "
+                   f"for line 1): {tempting['line']}; {sheet['side_to_move']} {material_text(tempting['material'])}")
+
+    if sheet["quiet"]:
+        out.append("Quiet position: no captures that win material, no hanging pieces, no threats and no forced mate")
+
+    out += render_concepts(sheet["concepts"], sheet["phase"])
+
     if sheet["themes"]:
         out.append("Puzzle themes: " + ", ".join(sheet["themes"]))
 
@@ -490,6 +633,7 @@ def main():
     parser.add_argument("--input", help="batch mode: text file with one FEN per line")
     parser.add_argument("--output", default="sheets.jsonl", help="batch mode: output JSONL file (default sheets.jsonl)")
     parser.add_argument("--workers", type=int, default=WORKERS, help=f"batch mode: parallel engines (default {WORKERS})")
+    parser.add_argument("--move", help="also run the check_move tool on this move (SAN)")
     args = parser.parse_args()
 
     if args.input:
@@ -501,7 +645,12 @@ def main():
         checked_board(args.fen)
     except ValueError as e:
         parser.error(f"invalid FEN: {e}")
-    print(fact_sheet(args.fen, args.depth, args.lines, args.plies))
+    if not args.move:
+        print(fact_sheet(args.fen, args.depth, args.lines, args.plies))
+        return
+    with open_engine() as engine:
+        sheet = build_sheet(engine, args.fen, args.depth, args.lines, args.plies)
+        print(render_sheet(sheet) + "\n\n" + check_move(engine, sheet, args.move, args.depth, args.plies))
 
 
 if __name__ == "__main__":
