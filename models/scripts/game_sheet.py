@@ -2,8 +2,9 @@
 # The position sheet (fact_sheet.py) covers the board in front of the user; this covers the game around it,
 # so the coach can answer "where did it go wrong?" without replaying the moves itself.
 #
-# Uses the [%eval] and [%clk] comments Lichess writes into analysed games. Stockfish only runs on the
-# positions where a mistake was made, to find the better move.
+# Uses the [%eval] and [%clk] comments Lichess writes into analysed games, so Stockfish only runs on the
+# positions where a mistake was made, to find the better move. A game without evals (every Chess.com game)
+# first gets them from add_evals().
 #
 # One game:
 #   python game_sheet.py --game-id <lichess id>      (looked up in data/processed/games/games.jsonl)
@@ -14,6 +15,7 @@
 import argparse
 import io
 import json
+import re
 from multiprocessing import Pool
 
 import chess
@@ -25,6 +27,7 @@ from fact_sheet import (BLUNDER, INACCURACY, MATE_CP, MAX_SECONDS, MISTAKE, eval
 
 GAMES_PATH = "../data/processed/games/games.jsonl"
 WORKERS = 12
+EVAL_DEPTH = 14          # every position of a game that comes without evals
 BETTER_MOVE_DEPTH = 16   # the better move and the punishing reply for each listed mistake
 LINE_MIN_PLIES, LINE_MAX_PLIES = 4, 8  # then more while captures continue, so the material is counted after them
 
@@ -36,16 +39,25 @@ CHECKPOINT_MOVES = 10    # the eval every 10 moves, so the course of the game is
 
 
 def speed(time_control):
-    # Lichess speed names from base + 40 * increment
-    base, increment = (int(x) for x in time_control.split("+"))
+    # (Lichess speed name from base + 40 * increment, the time control as the sheet writes it).
+    # Chess.com leaves out a zero increment ("600") and writes daily games as moves/seconds ("1/259200").
+    if "/" in time_control:
+        days = int(time_control.split("/")[1]) // 86400
+        return "daily", f"{plural(days, 'day', 'days')} per move"
+    if not re.fullmatch(r"\d+(\+\d+)?", time_control):
+        return "unknown time control", ""
+    base, increment = (int(x) for x in time_control.split("+")) if "+" in time_control else (int(time_control), 0)
     seconds = base + 40 * increment
-    if seconds < 180:
-        return "bullet"
-    if seconds < 480:
-        return "blitz"
-    if seconds < 1500:
-        return "rapid"
-    return "classical"
+    name = "bullet" if seconds < 180 else "blitz" if seconds < 480 else "rapid" if seconds < 1500 else "classical"
+    return name, f"{base}+{increment}"
+
+
+def opening_name(headers):
+    # Chess.com has no Opening header, only a link such as .../openings/Four-Knights-Game-Glek-Variation-4...Bb4-5.Bg2
+    name = headers.get("Opening")
+    if not name:
+        name = re.sub(r"(-|\.\.\.)\d+\..*", "", headers.get("ECOUrl", "").rsplit("/", 1)[-1]).replace("-", " ")
+    return f"{headers.get('ECO', '')} {name}".strip() or "unknown"
 
 
 def score_text(score):
@@ -60,14 +72,18 @@ def score_words(score):
 
 def how_it_ended(game, board):
     result = game.headers["Result"]
+    # Lichess writes "Time forfeit"; Chess.com "<name> won on time" or "Game drawn by timeout vs insufficient material"
     termination = game.headers.get("Termination", "")
+    on_time = termination == "Time forfeit" or termination.endswith(" on time") or "drawn by timeout" in termination
     winner = {"1-0": "White", "0-1": "Black"}.get(result)
 
     if winner:
         if board.is_checkmate():
             how = "by checkmate"
-        elif termination == "Time forfeit":
+        elif on_time:
             how = "on time"
+        elif termination.endswith("abandoned"):
+            how = "because the opponent left the game"
         else:
             how = "by resignation"
         return f"{winner} won {how}"
@@ -76,11 +92,30 @@ def how_it_ended(game, board):
         return "Draw by stalemate"
     if board.is_insufficient_material():
         return "Draw, not enough material to checkmate"
-    if termination == "Time forfeit":
+    if on_time:
         return "Draw: a flag fell but the other side had too little material to win"
     if board.is_repetition(3):
         return "Draw by repetition"
+    if board.is_fifty_moves():
+        return "Draw by the fifty-move rule"
     return "Draw agreed"
+
+
+def add_evals(engine, pgn):
+    # The game with an [%eval] after every move, as Lichess writes them. A game that has evals comes back as it is.
+    game = chess.pgn.read_game(io.StringIO(pgn))
+    if any(node.eval() for node in game.mainline()):
+        return pgn
+    for node in game.mainline():
+        board = node.board()
+        if board.is_checkmate():
+            continue  # read_moves() knows this one, and a finished mate has no eval
+        if board.is_game_over():
+            node.set_eval(chess.engine.PovScore(chess.engine.Cp(0), chess.WHITE))
+            continue
+        info = engine.analyse(board, chess.engine.Limit(depth=EVAL_DEPTH, time=MAX_SECONDS))
+        node.set_eval(info["score"], EVAL_DEPTH)
+    return str(game)
 
 
 def read_moves(game):
@@ -163,19 +198,21 @@ def phase_evals(moves):
 
 
 def build_game_sheet(engine, pgn):
-    game = chess.pgn.read_game(io.StringIO(pgn))
+    # Needs a finished game with at least one move
+    game = chess.pgn.read_game(io.StringIO(add_evals(engine, pgn)))
     headers = game.headers
     moves, final_board = read_moves(game)
     ending = how_it_ended(game, final_board)
     winner = {"1-0": chess.WHITE, "0-1": chess.BLACK}.get(headers["Result"])
+    speed_name, time_control = speed(headers.get("TimeControl", ""))
 
     sheet = {
-        "id": headers["Site"].rsplit("/", 1)[-1],
-        "white_elo": headers.get("WhiteElo"),
-        "black_elo": headers.get("BlackElo"),
-        "time_control": headers["TimeControl"],
-        "speed": speed(headers["TimeControl"]),
-        "opening": f"{headers.get('ECO', '')} {headers.get('Opening', '')}".strip(),
+        "id": headers.get("Site", "").rsplit("/", 1)[-1],
+        "white_elo": headers.get("WhiteElo", "unrated"),
+        "black_elo": headers.get("BlackElo", "unrated"),
+        "time_control": time_control,
+        "speed": speed_name,
+        "opening": opening_name(headers),
         "result": headers["Result"],
         "ending": ending,
         "full_moves": (len(moves) + 1) // 2,
@@ -224,8 +261,9 @@ def build_game_sheet(engine, pgn):
         sheet["inaccuracies"][name] = [{"move": m["label"], "drop": round(m["drop"], 1)}
                                        for m in own if INACCURACY <= m["drop"] < MISTAKE]
 
-        # First move played with under TIME_TROUBLE_SECONDS left, and how many mistakes came after it
-        low = next((m for m in own if m["clock"] is not None and m["clock"] < TIME_TROUBLE_SECONDS), None)
+        # First move played with under TIME_TROUBLE_SECONDS left, and how many mistakes came after it.
+        # In a Chess.com daily game the clock comments are the time spent on the move, not the time left.
+        low = speed_name != "daily" and next((m for m in own if m["clock"] is not None and m["clock"] < TIME_TROUBLE_SECONDS), None)
         if low:
             later = sum(m["drop"] >= MISTAKE for m in own if m["ply"] >= low["ply"])
             sheet["time_trouble"][name] = {"move": low["label"], "mistakes_after": later}
@@ -244,7 +282,7 @@ def plural(n, word, words):
 
 def render_game_sheet(sheet):
     out = [
-        f"Game: White ({sheet['white_elo']}) vs Black ({sheet['black_elo']}), {sheet['speed']} {sheet['time_control']}",
+        f"Game: White ({sheet['white_elo']}) vs Black ({sheet['black_elo']}), {sheet['speed']} {sheet['time_control']}".rstrip(),
         f"Opening: {sheet['opening']}",
         f"Result: {sheet['result']}, {sheet['ending']} after {sheet['full_moves']} moves",
         "Evaluation over the game (+ is good for White, - for Black):",

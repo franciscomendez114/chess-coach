@@ -22,13 +22,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))  # the data pipeline modules
 from check_answers import context, turn_problems
 from conversations import view
+from fact_sheet import MOVE_ARG_RE, TOOL_CALL_RE
 from score_factual_qa import moves
 
 EVAL_CONVERSATIONS = Path(__file__).parents[1] / "data/processed/conversations/eval_conversations_v3_checked.jsonl"
 # A reply ends at the end of the turn, or right after a tool call, where the app would run check_move
 STOP_TOKENS = ["<turn|>", "<|tool_response>"]
-TOOL_CALL_RE = re.compile(r"<\|tool_call>call:(\w+)\{(.*?)\}<tool_call\|>", re.DOTALL)
-MOVE_ARG_RE = re.compile(r'move:<\|"\|>(.*?)<\|"\|>')
 
 
 def eval_turns(num=None):

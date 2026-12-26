@@ -27,6 +27,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import sys
 from functools import partial
@@ -823,6 +824,10 @@ TOOLS = [{"type": "function", "function": {
     "parameters": {"type": "object", "required": ["move"], "properties": {
         "move": {"type": "string", "description": "the move in SAN, for example Nf3 or exd5"}}},
 }}]
+
+# How Gemma writes a call: <|tool_call>call:check_move{move:<|"|>Nf3<|"|>}<tool_call|>
+TOOL_CALL_RE = re.compile(r"<\|tool_call>call:(\w+)\{(.*?)\}<tool_call\|>", re.DOTALL)
+MOVE_ARG_RE = re.compile(r'move:<\|"\|>(.*?)<\|"\|>')
 
 
 def check_move(engine, sheet, move_text, depth=DEFAULT_DEPTH):
