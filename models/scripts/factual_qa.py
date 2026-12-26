@@ -5,7 +5,8 @@
 #   python factual_qa.py --input ../data/processed/puzzles/eval_sheets.jsonl --output ../data/processed/puzzles/eval_factual_qa.jsonl
 #
 # Each output row:
-#   {"type": "piece_on_square", "fen": "...", "messages": [system, user, assistant]}
+#   {"type": "piece_on_square", "fen": "...", "tools": the check_move declaration, "messages": [system, user, assistant]}
+# The tool is declared even though these answers never call it, because the app always declares it.
 
 import argparse
 import json
@@ -13,7 +14,7 @@ import random
 
 import chess
 
-from fact_sheet import color_name, describe, material_text
+from fact_sheet import TOOLS, color_name, describe, material_text
 
 SYSTEM_PROMPT = "You are a chess coach. Use only the analysis provided."
 QUESTIONS_PER_POSITION = 3  # different question types per position
@@ -176,12 +177,9 @@ def material(board, sheet, rng):
     white, black = sheet["material"]["white"], sheet["material"]["black"]
     question = rng.choice(["Who is ahead in material?", "What is the material count?", "Am I up or down material?"])
 
-    counts = f"White has {white} points of material and Black has {black}"
-    if white == black:
-        return question, f"{counts}, so material is equal."
-    leader = "White" if white > black else "Black"
-    diff = abs(white - black)
-    return question, f"{counts}, so {leader} is up {diff} point{'s' if diff > 1 else ''}."
+    # The sheet's own summary after "White 18, Black 29: ", which names the extra pieces
+    summary = sheet["material"]["text"].split(": ", 1)[1]
+    return question, f"White has {white} points of material and Black has {black}: {summary}."
 
 
 def pins(board, sheet, rng):
@@ -238,7 +236,7 @@ def make_rows(sheet, rng):
         if qa is None:
             continue
         question, answer = qa
-        rows.append({"type": name, "fen": sheet["fen"], "messages": [
+        rows.append({"type": name, "fen": sheet["fen"], "tools": json.dumps(TOOLS), "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": f"{sheet['text']}\n\nQuestion: {question}"},
             {"role": "assistant", "content": answer},

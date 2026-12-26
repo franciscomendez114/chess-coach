@@ -1,8 +1,7 @@
 # Scores model answers to the factual board questions from factual_qa.py.
 #
 # Input: JSONL where each row is a factual_qa.py row plus "response", the model's answer.
-#   python gemma-e2b-test.py --save ../data/results/gemma_e2b_base.jsonl
-#   python score_factual_qa.py --input ../data/results/gemma_e2b_base.jsonl
+#   python score_factual_qa.py --input ../data/results/gemma31b_v3_factual.jsonl     # run_eval.py output
 #   python score_factual_qa.py --input ... --show-wrong    # also print every wrong answer
 #
 # Two checks per answer:
@@ -74,9 +73,9 @@ def headline_ok(kind, question, expected, response):
         return False
 
     if kind == "material":
-        leader = re.search(r"so (White|Black) is up (\d+)", expected)
+        leader = re.search(r"(White|Black) is up (\d+)", expected)  # v2 "so Black is up 2", v3 ": Black is up 2 points"
         if not leader:
-            return "equal" in response.lower()
+            return "equal" in response.lower() or "level" in response.lower()  # v3 says "material is level"
         color, diff = leader.groups()
         return bool(re.search(rf"\b{color}\b[^.]*\bup\s+(?:by\s+)?{diff}\b", clean(response), re.IGNORECASE))
 

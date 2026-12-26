@@ -20,17 +20,19 @@ import chess
 import chess.engine
 import chess.pgn
 
-from fact_sheet import (BLUNDER, INACCURACY, MATE_CP, MISTAKE, format_score, game_phase, move_kind, move_label,
-                        open_engine, win_percent)
+from fact_sheet import (BLUNDER, INACCURACY, MATE_CP, MAX_SECONDS, MISTAKE, eval_text, eval_words,
+                        format_score, game_phase, line_brief, move_kind, move_label, open_engine, win_percent)
 
 GAMES_PATH = "../data/processed/games/games.jsonl"
 WORKERS = 12
-BETTER_MOVE_DEPTH = 14
+BETTER_MOVE_DEPTH = 16   # the better move and the punishing reply for each listed mistake
+LINE_MIN_PLIES, LINE_MAX_PLIES = 4, 8  # then more while captures continue, so the material is counted after them
 
 START_SCORE = chess.engine.PovScore(chess.engine.Cp(20), chess.WHITE)  # White's small edge before move 1
 
 MISTAKES_SHOWN = 3       # per side, the costliest first
 TIME_TROUBLE_SECONDS = 30
+CHECKPOINT_MOVES = 10    # the eval every 10 moves, so the course of the game is a lookup
 
 
 def speed(time_control):
@@ -51,22 +53,9 @@ def score_text(score):
     return "checkmate" if score.white().mate() == 0 else format_score(score.white())
 
 
-def eval_words(score):
-    # "about equal", "White is slightly better", ... from a White's-view PovScore
-    white = score.white()
-    if white.mate() == 0:
-        return "checkmate"
-    if white.is_mate():
-        return f"{'White' if white.mate() > 0 else 'Black'} has a forced mate"
-    cp = white.score()
-    leader = "White" if cp > 0 else "Black"
-    if abs(cp) < 50:
-        return "about equal"
-    if abs(cp) < 150:
-        return f"{leader} is slightly better"
-    if abs(cp) < 300:
-        return f"{leader} is clearly better"
-    return f"{leader} is winning"
+def score_words(score):
+    # "+0.06, about equal" from a PovScore
+    return eval_text(score.white())
 
 
 def how_it_ended(game, board):
@@ -107,11 +96,15 @@ def read_moves(game):
             after = chess.engine.PovScore(chess.engine.MateGiven, mover) if node.board().is_checkmate() else before
         drop = (win_percent(before.pov(mover).score(mate_score=MATE_CP))
                 - win_percent(after.pov(mover).score(mate_score=MATE_CP)))
+        captured = None
+        if board.is_capture(node.move):
+            captured = "pawn" if board.is_en_passant(node.move) else chess.piece_name(board.piece_type_at(node.move.to_square))
         moves.append({
             "ply": len(moves),
             "fen": board.fen(),
             "mover": mover,
             "label": move_label(board, board.san(node.move)),
+            "captured": captured,
             "before": before,
             "after": after,
             "drop": drop,
@@ -123,14 +116,31 @@ def read_moves(game):
     return moves, board
 
 
-def better_move(engine, fen):
+def engine_line(engine, fen):
+    # The engine's best move from a position, with the line, what its captures take and the net material
     board = chess.Board(fen)
-    info = engine.analyse(board, chess.engine.Limit(depth=BETTER_MOVE_DEPTH))
+    if board.is_game_over():
+        return None
+    info = engine.analyse(board, chess.engine.Limit(depth=BETTER_MOVE_DEPTH, time=MAX_SECONDS))
     pv = info.get("pv", [])
     if not pv:
         return None
-    return {"move": move_label(board, board.san(pv[0])), "line": board.variation_san(pv[:4]),
-            "eval_white": format_score(info["score"].white())}
+    line, captures, net = line_brief(board, pv, LINE_MIN_PLIES, LINE_MAX_PLIES)
+    return {"move": move_label(board, board.san(pv[0])), "line": line, "captures": captures, "net": net,
+            "eval_white": format_score(info["score"].white()), "eval_text": eval_text(info["score"].white())}
+
+
+def annotated_moves(moves):
+    # The game's moves, each numbered, with what every capture took and our mistake labels:
+    # "16... Bxe4 (takes pawn)", "11. Ne2 (blunder)". Without them the model guessed what captures took.
+    out = []
+    for m in moves:
+        notes = [f"takes {m['captured']}"] if m["captured"] else []
+        kind = move_kind(m["drop"])
+        if kind:
+            notes.append(kind)
+        out.append(m["label"] + (f" ({'; '.join(notes)})" if notes else ""))
+    return " ".join(out)
 
 
 def turning_point(moves, winner):
@@ -170,11 +180,15 @@ def build_game_sheet(engine, pgn):
         "ending": ending,
         "full_moves": (len(moves) + 1) // 2,
         "phases": [{"phase": phase, "move": m["label"], "eval_white": score_text(m["after"]),
-                    "words": eval_words(m["after"])} for phase, m in phase_evals(moves)],
+                    "words": eval_words(m["after"].white())} for phase, m in phase_evals(moves)],
+        "checkpoints": [{"move": m["label"], "text": score_words(m["after"])}
+                        for m in moves if m["mover"] == chess.BLACK and (m["ply"] + 1) % (2 * CHECKPOINT_MOVES) == 0],
         "counts": {},
         "mistakes": {},
+        "inaccuracies": {},
         "turning_point": None,
         "time_trouble": {},
+        "moves_text": annotated_moves(moves),
     }
 
     for color in chess.COLORS:
@@ -186,17 +200,29 @@ def build_game_sheet(engine, pgn):
             "blunders": sum(m["drop"] >= BLUNDER for m in own),
         }
 
-        # The costliest mistakes and blunders, each with the engine's better move
+        # The costliest mistakes and blunders, costliest first, each with the engine's better move and the
+        # reply that punishes it, and what the opponent really played next
         worst = sorted((m for m in own if m["drop"] >= MISTAKE), key=lambda m: -m["drop"])[:MISTAKES_SHOWN]
-        sheet["mistakes"][name] = [{
-            "ply": m["ply"],
-            "move": m["label"],
-            "kind": move_kind(m["drop"]),
-            "drop": round(m["drop"], 1),
-            "eval_before": score_text(m["before"]),
-            "eval_after": score_text(m["after"]),
-            "better": better_move(engine, m["fen"]),
-        } for m in sorted(worst, key=lambda m: m["ply"])]
+        sheet["mistakes"][name] = []
+        for m in worst:
+            board = chess.Board(m["fen"])
+            board.push_san(m["label"].split()[-1])
+            reply = moves[m["ply"] + 1]["label"] if m["ply"] + 1 < len(moves) else None
+            sheet["mistakes"][name].append({
+                "ply": m["ply"],
+                "move": m["label"],
+                "kind": move_kind(m["drop"]),
+                "drop": round(m["drop"], 1),
+                "eval_before": score_text(m["before"]),
+                "eval_after": score_text(m["after"]),
+                "before_text": score_words(m["before"]),
+                "after_text": score_words(m["after"]),
+                "better": engine_line(engine, m["fen"]),
+                "punish": engine_line(engine, board.fen()),
+                "reply": reply,
+            })
+        sheet["inaccuracies"][name] = [{"move": m["label"], "drop": round(m["drop"], 1)}
+                                       for m in own if INACCURACY <= m["drop"] < MISTAKE]
 
         # First move played with under TIME_TROUBLE_SECONDS left, and how many mistakes came after it
         low = next((m for m in own if m["clock"] is not None and m["clock"] < TIME_TROUBLE_SECONDS), None)
@@ -207,8 +233,13 @@ def build_game_sheet(engine, pgn):
     point = turning_point(moves, winner)
     if point:
         sheet["turning_point"] = {"move": point["label"], "by": "White" if point["mover"] == chess.WHITE else "Black",
-                                  "eval_after": score_text(point["after"])}
+                                  "eval_after": score_text(point["after"]), "after_text": score_words(point["after"]),
+                                  "winner": "White" if winner == chess.WHITE else "Black"}
     return sheet
+
+
+def plural(n, word, words):
+    return f"{n} {word if n == 1 else words}"
 
 
 def render_game_sheet(sheet):
@@ -216,31 +247,47 @@ def render_game_sheet(sheet):
         f"Game: White ({sheet['white_elo']}) vs Black ({sheet['black_elo']}), {sheet['speed']} {sheet['time_control']}",
         f"Opening: {sheet['opening']}",
         f"Result: {sheet['result']}, {sheet['ending']} after {sheet['full_moves']} moves",
-        "Evaluation over the game (from White's view):",
+        "Evaluation over the game (+ is good for White, - for Black):",
     ]
     for p in sheet["phases"]:
         evaluation = p["words"] if p["words"] == "checkmate" else f"{p['eval_white']}, {p['words']}"
         out.append(f"   - End of the {p['phase']} ({p['move']}): {evaluation}")
+    if sheet["checkpoints"]:
+        out.append("   - Every 10 moves: " + "; ".join(f"after {c['move']}: {c['text']}" for c in sheet["checkpoints"]))
 
+    out.append("Mistakes and blunders, costliest first (drop = how many win% points the move cost its player):")
     for name in ("White", "Black"):
         c = sheet["counts"][name]
-        out.append(f"{name}: inaccuracies {c['inaccuracies']}, mistakes {c['mistakes']}, blunders {c['blunders']}")
-        for m in sheet["mistakes"][name]:
-            text = f"   - {m['move']} ({m['kind']}): eval {m['eval_before']} -> {m['eval_after']}"
+        out.append(f"{name}: {plural(c['inaccuracies'], 'inaccuracy', 'inaccuracies')}, "
+                   f"{plural(c['mistakes'], 'mistake', 'mistakes')}, {plural(c['blunders'], 'blunder', 'blunders')}")
+        for i, m in enumerate(sheet["mistakes"][name]):
+            biggest = f", {name}'s biggest" if i == 0 else ""
+            out.append(f"   - {m['move']} ({m['kind']}{biggest}, drop {m['drop']}): eval {m['before_text']} -> {m['after_text']}")
             if m["better"]:
-                text += f"; better was {m['better']['move']} ({m['better']['eval_white']}): {m['better']['line']}"
-            out.append(text)
+                b = m["better"]
+                facts = "; ".join(b["captures"] + [b["net"]])
+                out.append(f"      Instead, {name} could play {b['move']} ({b['eval_text']}): {b['line']}; {facts}")
+            if m["punish"]:
+                p = m["punish"]
+                facts = "; ".join(p["captures"] + [p["net"]])
+                out.append(f"      Why it was bad, the engine's best reply: {p['move']} ({p['eval_text']}): {p['line']}; {facts}")
+                if m["reply"]:
+                    played = "the engine's reply" if m["reply"].split()[-1] == p["move"].split()[-1] else "a different move"
+                    out.append(f"      In the game the reply was {m['reply']} ({played})")
+        if sheet["inaccuracies"][name]:
+            out.append(f"   - {name}'s inaccuracies: " + ", ".join(f"{m['move']} (drop {m['drop']})" for m in sheet["inaccuracies"][name]))
 
     point = sheet["turning_point"]
     if point:
-        out.append(f"Turning point: after {point['move']} by {point['by']} ({point['eval_after']}), "
-                   f"the winner stayed clearly better to the end")
+        out.append(f"Turning point: from {point['move']} ({point['by']}'s move, {point['after_text']}) on, "
+                   f"{point['winner']} stayed clearly better (1.5 or more) to the end of the game")
     elif sheet["result"] != "1/2-1/2":
         out.append("Turning point: none, the winner was not clearly better at the end")
 
     for name, t in sheet["time_trouble"].items():
         out.append(f"Time trouble: {name} had under {TIME_TROUBLE_SECONDS} seconds from {t['move']} on, "
-                   f"and made {t['mistakes_after']} mistakes or blunders after that")
+                   f"and made {plural(t['mistakes_after'], 'mistake or blunder', 'mistakes or blunders')} after that")
+    out.append(f"Moves (with what each capture took, and the mistake labels above): {sheet['moves_text']}")
     return "\n".join(out)
 
 
@@ -269,11 +316,11 @@ def worker_game_sheet(row):
         return {"id": row["id"], "error": f"{type(e).__name__}: {e}"}
 
 
-def run_batch(input_path, output_path):
+def run_batch(input_path, output_path, workers=WORKERS):
     with open(input_path) as f:
         rows = [json.loads(line) for line in f]
     errors = 0
-    with Pool(WORKERS, initializer=start_worker) as pool, open(output_path, "w") as out:
+    with Pool(workers, initializer=start_worker) as pool, open(output_path, "w") as out:
         for done, sheet in enumerate(pool.imap(worker_game_sheet, rows, chunksize=4), 1):
             out.write(json.dumps(sheet) + "\n")
             errors += "error" in sheet
@@ -286,10 +333,11 @@ def main():
     parser.add_argument("--game-id", help="Lichess game id from games.jsonl")
     parser.add_argument("--input", help="batch mode: games JSONL from sample_games.py")
     parser.add_argument("--output", default="game_sheets.jsonl", help="batch mode: output JSONL")
+    parser.add_argument("--workers", type=int, default=WORKERS, help=f"batch mode: parallel engines (default {WORKERS})")
     args = parser.parse_args()
 
     if args.input:
-        run_batch(args.input, args.output)
+        run_batch(args.input, args.output, args.workers)
         return
 
     with open(GAMES_PATH) as f:

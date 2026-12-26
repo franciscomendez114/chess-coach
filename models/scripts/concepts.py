@@ -110,19 +110,19 @@ def king_safety(board, color):
     shield = [chess.square_name(sq) for sq in pawns_on_files(board, color, near_files)
               if chess.square_rank(sq) - rank in (forward(color), 2 * forward(color))]
 
-    # Enemy pieces (not pawns or the king) that hit the king or the squares around it
+    # Enemy pieces (not pawns or the king) that hit the king or the squares around it, with the squares they hit
     zone = chess.SquareSet(chess.BB_KING_ATTACKS[king]) | chess.SquareSet.from_square(king)
-    attackers = set()
-    for sq in zone:
+    attackers = {}
+    for sq in sorted(zone):
         for attacker in board.attackers(not color, sq):
             if board.piece_type_at(attacker) not in (chess.PAWN, chess.KING):
-                attackers.add(attacker)
+                attackers.setdefault(attacker, []).append(chess.square_name(sq))
 
     return {
         "square": chess.square_name(king),
         "shield": shield,
-        "attackers": [f"{chess.piece_symbol(board.piece_type_at(sq)).upper()}{chess.square_name(sq)}"
-                      for sq in sorted(attackers)],
+        "attackers": [f"{chess.piece_symbol(board.piece_type_at(sq)).upper()}{chess.square_name(sq)} ({', '.join(hit)})"
+                      for sq, hit in sorted(attackers.items())],
         "files_without_own_pawn": [chess.FILE_NAMES[f] for f in sorted(near_files)
                                    if not pawns_on_files(board, color, {f})],
     }
@@ -145,9 +145,30 @@ def mobility(board, color):
     return copy.pseudo_legal_moves.count()
 
 
+def majorities(board):
+    # Pawn majorities by wing (queenside a-d, kingside e-h), the classic source of a passed pawn
+    out = []
+    for wing, files in (("queenside", {0, 1, 2, 3}), ("kingside", {4, 5, 6, 7})):
+        white, black = len(pawns_on_files(board, chess.WHITE, files)), len(pawns_on_files(board, chess.BLACK, files))
+        if white != black:
+            leader = "White" if white > black else "Black"
+            out.append(f"{leader} has a {wing} pawn majority ({max(white, black)} against {min(white, black)})")
+    return out
+
+
+def opposite_bishops(board):
+    # One bishop each, on squares of different colours: often drawish in an endgame, sharp in a middlegame
+    white, black = board.pieces(chess.BISHOP, chess.WHITE), board.pieces(chess.BISHOP, chess.BLACK)
+    if len(white) != 1 or len(black) != 1:
+        return False
+    w, b = next(iter(white)), next(iter(black))
+    return (chess.square_file(w) + chess.square_rank(w)) % 2 != (chess.square_file(b) + chess.square_rank(b)) % 2
+
+
 def concepts(board):
     files = file_status(board)
-    result = {"files": files, "bishop_pair": None}
+    result = {"files": files, "bishop_pair": None, "majorities": majorities(board),
+              "opposite_bishops": opposite_bishops(board)}
     for color in chess.COLORS:
         name = COLOR_NAMES[color]
         result[name] = {
@@ -167,9 +188,16 @@ def render_concepts(c, phase):
     out = ["Pawn structure:"]
     for name in ("White", "Black"):
         pawns = c[name]["pawns"]
-        parts = [f"{label} {' '.join(pawns[key])}" for key, label in
-                 (("passed", "passed"), ("isolated", "isolated"), ("backward", "backward"))
-                 if pawns[key]]
+        parts = []
+        if pawns["passed"]:
+            # How far each passed pawn is from promoting, since that decides most endgames
+            color = chess.WHITE if name == "White" else chess.BLACK
+            def to_go(sq):
+                rank = chess.square_rank(chess.parse_square(sq))
+                n = 7 - rank if color == chess.WHITE else rank
+                return f"{sq} ({n} square{'s' if n > 1 else ''} from promoting)"
+            parts.append("passed " + ", ".join(to_go(sq) for sq in pawns["passed"]))
+        parts += [f"{key} {' '.join(pawns[key])}" for key in ("isolated", "backward") if pawns[key]]
         if pawns["doubled"]:
             parts.append("doubled on the " + ", ".join(f"{f}-file" for f in pawns["doubled"]))
         out.append(f"   - {name}: " + ("; ".join(parts) if parts else "no passed, isolated, backward or doubled pawns"))
@@ -186,8 +214,12 @@ def render_concepts(c, phase):
             out.append(f"{name} rooks and queens on open or half-open files: " + "; ".join(c[name]["heavy_pieces_on_files"]))
         if c[name]["outposts"]:
             out.append(f"{name} outposts (pawn-defended, no enemy pawn can attack): " + "; ".join(c[name]["outposts"]))
+    if c["majorities"]:
+        out.append("Pawn majorities: " + "; ".join(c["majorities"]))
     if c["bishop_pair"]:
         out.append(f"Bishop pair: {c['bishop_pair']} (the other side does not have both bishops)")
+    if c["opposite_bishops"]:
+        out.append("Bishops: one each, on opposite colours")
 
     # In an endgame the king should be active, so shield and attackers are noise there
     if phase != "endgame":
@@ -196,16 +228,25 @@ def render_concepts(c, phase):
             king = c[name]["king"]
             parts = [f"pawn shield {' '.join(king['shield'])}" if king["shield"] else "no pawn shield"]
             if king["attackers"]:
-                parts.append("enemy pieces aiming at it or the squares around it: " + " ".join(king["attackers"]))
+                parts.append("enemy pieces hitting it or the squares next to it: " + ", ".join(king["attackers"]))
             else:
-                parts.append("no enemy pieces aiming at the squares around it")
+                parts.append("no enemy pieces hit the squares next to it")
             if king["files_without_own_pawn"]:
                 parts.append("files next to it without its own pawn: " + ", ".join(king["files_without_own_pawn"]))
             if king["square"][0] in "de":
                 parts.append("still in the center")
             out.append(f"   - {name} king on {king['square']}: " + "; ".join(parts))
 
-    out.append(f"Space (squares in the opponent's half controlled by pawns): "
-               f"White {c['White']['space']}, Black {c['Black']['space']}")
-    out.append(f"Mobility (moves available): White {c['White']['mobility']}, Black {c['Black']['mobility']}")
+    out.append(f"Space (squares in the other half controlled by pawns): White {c['White']['space']}, "
+               f"Black {c['Black']['space']}, so {more(c, 'space', 'has more space', 'space is even')}")
+    out.append(f"Mobility (moves available): White {c['White']['mobility']}, Black {c['Black']['mobility']}, "
+               f"so {more(c, 'mobility', 'has more moves', 'mobility is even')}")
     return out
+
+
+def more(c, key, leads, even):
+    # The comparison in words, so "you have more space" is a lookup and not arithmetic
+    white, black = c["White"][key], c["Black"][key]
+    if white == black:
+        return even
+    return f"{'White' if white > black else 'Black'} {leads}"

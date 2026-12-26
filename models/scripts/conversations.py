@@ -2,8 +2,7 @@
 # Code writes the answers it can read off the sheet; explanation answers are left empty (None)
 # for teacher.py to fill with GPT-6.3 Astra, then check_answers.py checks them.
 #
-#   python conversations.py --num 50 --output ../data/processed/conversations/bakeoff.jsonl
-#   python conversations.py --num 5000 --output ../data/processed/conversations/conversations.jsonl
+#   python conversations.py --num 3000 --output ../data/processed/conversations/train_conversations.jsonl
 #   python conversations.py --num 200 --eval --output ../data/processed/conversations/eval_conversations.jsonl
 #
 # Each output row:
@@ -39,19 +38,11 @@ ILLEGAL_SHARE = 0.2       # "what if I play X?" with an X that is not legal, so 
 TURN_WEIGHTS = {1: 0.4, 2: 0.4, 3: 0.2}
 EARLIER_KEPT = 1          # earlier positions the model sees in full; older ones shrink to one line
 
-# Teacher effort per turn type; a conversation runs at the highest effort among its teacher turns
-EXPLAIN_EFFORT = "high"
+# Teacher effort per turn type; a conversation runs at the highest effort among its teacher turns.
+# GPT-6.2 Sol only thinks at xhigh; an off-topic reply needs no thinking.
+EXPLAIN_EFFORT = "xhigh"
 OFF_TOPIC_EFFORT = "low"
 EFFORT_ORDER = ["low", "medium", "high", "xhigh"]
-
-# The coach's one tool. The backend answers a call with fact_sheet.check_move on the current position.
-TOOLS = [{"type": "function", "function": {
-    "name": "check_move",
-    "description": "Ask the engine about one move in the current position. Use it when the player asks "
-                   "about a move that the analysis and earlier engine checks do not cover.",
-    "parameters": {"type": "object", "required": ["move"], "properties": {
-        "move": {"type": "string", "description": "the move in SAN, for example Nf3 or exd5"}}},
-}}]
 
 
 def view(messages):
@@ -74,7 +65,7 @@ def shrink(content):
     end = content.index("\n\nQuestion: ", start)
     block = content[start:end]
     side = re.search(r"\((\w+) to move\)", block).group(1)
-    played = re.search(r"In the game (.+?) was played here", block).group(1)
+    played = re.search(r"You played (.+?) here in the game", block).group(1)
     move, score = re.search(r"Line 1: (\S+) \(([^)]+)\)", block).groups()
     stub = f"CURRENT POSITION ({side} to move): {played} was played here; the engine's top move was {move} ({score})"
     return content[:start] + stub + content[end:]
@@ -102,7 +93,7 @@ def top_lines(ctx, rng):
         return None
     question = rng.choice(["What are the top three lines here?", "What are the engine's best lines?",
                            "show me the top engine lines", "What are my best options here?"])
-    parts = [f"Line {i} is {line['move']} ({line['eval_white']}): {line['san']}." for i, line in enumerate(lines, 1)]
+    parts = [f"Line {i} is {line['move']} ({line['eval_text']}): {line['san']}." for i, line in enumerate(lines, 1)]
     return question, "The engine's top lines, with evals from White's view: " + " ".join(parts)
 
 
@@ -112,7 +103,7 @@ def best_move(ctx, rng):
         return None
     question = rng.choice(["What is the best move here?", "What should I play?", "whats the best move",
                            "What does the engine want here?"])
-    return question, f"The engine's top move is {line['move']} ({line['eval_white']} from White's view): {line['san']}."
+    return question, f"The engine's top move is {line['move']} ({line['eval_text']}): {line['san']}."
 
 
 WHAT_IF_QUESTIONS = ["What if I play {move}?", "Is {move} any good here?", "what about {move}?",
@@ -160,7 +151,7 @@ def what_if(ctx, rng):
     reply = None  # the teacher explains the engine's answer
     if not legal:
         reply = (f"{move} is not a legal move in this position, maybe you meant another piece or square? "
-                 f"The engine's top move here is {line['move']} ({line['eval_white']} from White's view).")
+                 f"The engine's top move here is {line['move']} ({line['eval_text']}).")
     return rng.choice(WHAT_IF_QUESTIONS).format(move=move), [call, result, {"role": "assistant", "content": reply}]
 
 
@@ -405,7 +396,11 @@ def build(ctx, recipe, rng):
         question, replies = asked
 
         if len(messages) == 1:
-            first = ctx["sheet"]["text"] if "g" not in ctx else game_block(ctx["g"], ctx["game"], ctx["me"]) + "\n\n" + position_block(ctx["p"])
+            # The first question carries the whole context: the sheet, or the game plus the position
+            if "g" in ctx:
+                first = game_block(ctx["g"], ctx["game"], ctx["me"]) + "\n\n" + position_block(ctx["p"])
+            else:
+                first = ctx["sheet"]["text"]
             content = f"{first}\n\nQuestion: {question}"
         elif new_block:
             content = f"{new_block}\n\nQuestion: {question}"
@@ -491,7 +486,9 @@ def main():
                              "fen": fen, "turns": recipe, "effort": effort,
                              "teacher_turns": teacher_turns, "messages": messages})
                 made += 1
-            print(f"{mode}: {made} conversations")
+                if made % 250 == 0:
+                    print(f"{mode}: {made}/{target}", flush=True)
+            print(f"{mode}: {made} conversations", flush=True)
 
     rng.shuffle(rows)
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
